@@ -2,6 +2,17 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.2] - 2026-11-27
+
+### Added
+- **Built-in Folder Browser Modal (`F3` / `Ctrl+O` in `+ New Agent`)**: Kernel `access(2)` filtering hides unreadable directories, follows symlinks (with `↗ name → target` display), preserves logical paths for `..` navigation, shows quick-jump pills (`~ Home`, `~/ss`, `/ Root`, pinned workspaces), live filtering, and blocks selecting read-only directories with a clear warning while still allowing traversal through them.
+- **Upgraded `fzf` Folder Search**: Searches `$HOME` with `--follow --no-ignore --max-depth 4`, current directory, and `zoxide` frecent paths if installed, plus read-only selection guards across `fzf`, `yazi`, and manual path entry.
+- **Hover Pane Resizing**: `Ctrl+Scroll` (and `Alt+Scroll` fallback) resizes the hovered pane (Inspector, Sidebar, Chat, or Composer).
+
+### Fixed
+- **Full-Width `lume` / File Previews**: File previews now render at the full inner width of the Inspector and automatically re-render after dragging borders, `Ctrl/Alt+Scroll` resizing, or terminal resize.
+- **Default Inspector Width**: Widened default right pane from `44` to `56` columns so the `yazi` tab is visible by default.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added
