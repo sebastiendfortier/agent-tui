@@ -1,0 +1,533 @@
+mod chat;
+mod composer;
+mod inspector;
+mod modals;
+mod sidebar;
+
+use crate::app::{ActiveModal, App};
+use crate::pi::sessions::shorten_path;
+use crate::theme::Theme;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+use ratatui::Frame;
+
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub fn spinner_char(tick: usize) -> &'static str {
+    SPINNER[tick % SPINNER.len()]
+}
+
+pub fn render(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    app.hits = Default::default();
+
+    // Paint deep slate background
+    frame.render_widget(
+        Block::default().style(Style::default().bg(Theme::bg())),
+        area,
+    );
+
+    // Top bar (1 line) + main 3-pane body + bottom status bar (1 line)
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    render_top_bar(frame, app, root[0]);
+    render_body(frame, app, root[1]);
+    render_bottom_bar(frame, app, root[2]);
+
+    // Floating composer autocomplete popup (above composer)
+    if !app.completion_items.is_empty() {
+        composer::render_completions(frame, app);
+    }
+
+    // Centered modals
+    if app.modal != ActiveModal::None {
+        modals::render_modal(frame, app, area);
+    }
+}
+
+fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let mut spans = vec![
+        Span::styled(
+            format!(" ◈ {} ", app.backend.badge().to_uppercase()),
+            Style::default()
+                .fg(Theme::bg())
+                .bg(Theme::accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ", Style::default().bg(Theme::sidebar_bg())),
+        Span::styled(
+            shorten_path(&app.cwd),
+            Style::default()
+                .fg(Theme::text())
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    if let Some(ref branch) = app.git.branch {
+        spans.push(Span::styled("  ⎇ ", Style::default().fg(Theme::muted())));
+        spans.push(Span::styled(
+            branch.clone(),
+            Style::default().fg(Theme::accent_cyan()),
+        ));
+        if app.git.is_worktree || app.active_worktree_repo.is_some() {
+            spans.push(Span::styled(
+                " [WT]",
+                Style::default()
+                    .fg(Theme::purple())
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+
+    if !app.git.files.is_empty() {
+        spans.push(Span::styled("  ", Style::default()));
+        spans.push(Span::styled(
+            format!("+{}", app.git.total_added),
+            Style::default().fg(Theme::green()),
+        ));
+        spans.push(Span::styled(" ", Style::default()));
+        spans.push(Span::styled(
+            format!("-{}", app.git.total_removed),
+            Style::default().fg(Theme::red()),
+        ));
+    }
+
+    if !app.scheduler.is_empty() {
+        spans.push(Span::styled("  ", Style::default()));
+        spans.push(Span::styled(
+            format!("⏰{}", app.scheduler.len()),
+            Style::default().fg(Theme::accent_cyan()),
+        ));
+    }
+
+    let running_n = app.running_agent_count();
+    if running_n > 0 {
+        spans.push(Span::styled("   ", Style::default()));
+        let lbl = if running_n > 1 {
+            format!("{} {} Running", spinner_char(app.tick), running_n)
+        } else {
+            format!("{} Running", spinner_char(app.tick))
+        };
+        spans.push(Span::styled(
+            lbl,
+            Style::default()
+                .fg(Theme::amber())
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if app.is_compacting {
+        spans.push(Span::styled("   ", Style::default()));
+        spans.push(Span::styled(
+            format!("{} Compacting", spinner_char(app.tick)),
+            Style::default().fg(Theme::purple()),
+        ));
+    }
+
+    // Right-aligned clickable action buttons + token counter
+    let ctx = app.context_window();
+    let tok_str = if app.total_tokens.total > 0 && ctx > 0 {
+        format!(" {} / {}k ", format_k(app.total_tokens.total), ctx / 1000)
+    } else {
+        String::new()
+    };
+    let mouse_btn = if app.mouse_capture {
+        " Mouse:ON "
+    } else {
+        " Mouse:OFF (F9) "
+    };
+    let perm_btn = format!(" {} ", app.permission_policy.badge());
+    let cust_btn = " ⚙ Customize ";
+    let help_btn = " ? Help ";
+
+    let right_len = tok_str.chars().count()
+        + perm_btn.chars().count()
+        + mouse_btn.chars().count()
+        + cust_btn.chars().count()
+        + help_btn.chars().count()
+        + 4;
+    let left_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let pad = (area.width as usize).saturating_sub(left_len + right_len);
+
+    let mut rx = area.x + (left_len + pad + tok_str.chars().count()) as u16;
+    let pw = perm_btn.chars().count() as u16;
+    app.hits.perm_badge_btn = Rect::new(rx, area.y, pw, 1);
+    rx += pw + 1;
+    let mw = mouse_btn.chars().count() as u16;
+    app.hits.mouse_toggle_btn = Rect::new(rx, area.y, mw, 1);
+    rx += mw + 1;
+    let cw = cust_btn.chars().count() as u16;
+    app.hits.customize_btn = Rect::new(rx, area.y, cw, 1);
+    rx += cw + 1;
+    let hw = help_btn.chars().count() as u16;
+    app.hits.help_btn = Rect::new(rx, area.y, hw, 1);
+
+    spans.push(Span::raw(" ".repeat(pad)));
+    if !tok_str.is_empty() {
+        spans.push(Span::styled(tok_str, Style::default().fg(Theme::muted())));
+    }
+    let perm_col = match app.permission_policy {
+        crate::config::PermissionPolicy::FullAuto => Theme::amber(),
+        crate::config::PermissionPolicy::Ask => Theme::accent_cyan(),
+        crate::config::PermissionPolicy::ReadOnly => Theme::green(),
+    };
+    spans.push(Span::styled(
+        perm_btn,
+        Style::default()
+            .fg(perm_col)
+            .bg(Theme::pill_bg())
+            .add_modifier(Modifier::BOLD),
+    ));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        mouse_btn,
+        Style::default()
+            .fg(if app.mouse_capture {
+                Theme::green()
+            } else {
+                Theme::amber()
+            })
+            .bg(Theme::pill_bg()),
+    ));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        cust_btn,
+        Style::default().fg(Theme::text_soft()).bg(Theme::pill_bg()),
+    ));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        help_btn,
+        Style::default()
+            .fg(Theme::accent_cyan())
+            .bg(Theme::pill_bg()),
+    ));
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Theme::sidebar_bg())),
+        area,
+    );
+}
+
+fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
+    let mut constraints = Vec::new();
+    let show_left = app.show_sidebar && area.width >= 70;
+    let show_right = app.show_inspector && area.width >= 95;
+
+    let left_w = app.sidebar_width.clamp(18, (area.width * 55) / 100);
+    let right_w = app.inspector_width.clamp(24, (area.width * 75) / 100);
+
+    if show_left {
+        constraints.push(Constraint::Length(left_w));
+    }
+    constraints.push(Constraint::Min(28));
+    if show_right {
+        constraints.push(Constraint::Length(right_w));
+    }
+
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+
+    let mut idx = 0;
+    if show_left {
+        let rect = panes[idx];
+        app.hits.sidebar_rect = rect;
+        app.hits.left_divider_x = Some(rect.x + rect.width.saturating_sub(1));
+        sidebar::render(frame, app, rect);
+        idx += 1;
+    }
+
+    let center_rect = panes[idx];
+    idx += 1;
+
+    // Split center into Chat Timeline + draggable Composer
+    let min_input_h = (app.input.lines().count().max(1) as u16 + 4).min(12);
+    let max_comp_h = center_rect.height.saturating_sub(6).max(5);
+    let composer_h = app.composer_height.max(min_input_h).clamp(5, max_comp_h);
+    let center_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(composer_h)])
+        .split(center_rect);
+
+    app.hits.chat_rect = center_chunks[0];
+    app.hits.composer_rect = center_chunks[1];
+    app.hits.center_divider_y = Some(center_chunks[1].y);
+
+    chat::render(frame, app, center_chunks[0]);
+    composer::render(frame, app, center_chunks[1]);
+
+    if show_right {
+        let rect = panes[idx];
+        app.hits.inspector_rect = rect;
+        app.hits.right_divider_x = Some(rect.x);
+        inspector::render(frame, app, rect);
+    }
+}
+
+fn render_bottom_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let line = if let Some(tip) = app.hover_tooltip() {
+        Line::from(vec![
+            Span::styled(" ℹ ", Style::default().fg(Theme::accent_cyan())),
+            Span::styled(tip.to_string(), Style::default().fg(Theme::text())),
+        ])
+    } else if let Some(toast) = app.current_toast() {
+        Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(Theme::accent())),
+            Span::styled(toast.to_string(), Style::default().fg(Theme::text())),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" Alt+B", Style::default().fg(Theme::accent())),
+            Span::styled(" Sidebar  ", Style::default().fg(Theme::muted())),
+            Span::styled("Ctrl+R", Style::default().fg(Theme::accent())),
+            Span::styled(" Inspector  ", Style::default().fg(Theme::muted())),
+            Span::styled("Alt+M", Style::default().fg(Theme::accent())),
+            Span::styled(" Model  ", Style::default().fg(Theme::muted())),
+            Span::styled("F6", Style::default().fg(Theme::accent())),
+            Span::styled(" Customize  ", Style::default().fg(Theme::muted())),
+            Span::styled("F9", Style::default().fg(Theme::accent())),
+            Span::styled(" Mouse/Copy  ", Style::default().fg(Theme::muted())),
+            Span::styled("Drag borders", Style::default().fg(Theme::accent_cyan())),
+            Span::styled(" Resize  ", Style::default().fg(Theme::muted())),
+            Span::styled("Ctrl+Q", Style::default().fg(Theme::accent())),
+            Span::styled(" Quit", Style::default().fg(Theme::muted())),
+        ])
+    };
+
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(Theme::sidebar_bg())),
+        area,
+    );
+}
+
+fn format_k(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ChatItem, CustomTab, InspectorTab};
+    use crate::git::DiffFile;
+    use crate::pi::rpc::ModelInfo;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use serde_json::json;
+
+    fn render_to_string(app: &mut App, w: u16, h: u16) -> String {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn make_app() -> App {
+        let dir = std::env::temp_dir().join(format!("agent-tui-ui-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("main.rs"), "fn main() {\n    // hello\n}\n").unwrap();
+        let mut app = App::new(dir, "/usr/bin/pi".to_string());
+        app.workspace_files = vec!["main.rs".to_string()];
+        app.selected_file = 0;
+        app.file_preview_path.clear();
+        app.load_selected_file_preview();
+        app.models = vec![ModelInfo {
+            id: "example/qwen-coder".into(),
+            name: "Qwen Coder".into(),
+            provider: "openai".into(),
+            reasoning: true,
+            context_window: 229376,
+            max_tokens: 32768,
+        }];
+        app.pi_state.model = Some(app.models[0].clone());
+        app
+    }
+
+    #[test]
+    fn renders_three_pane_welcome_and_model_pill() {
+        let mut app = make_app();
+        let screen = render_to_string(&mut app, 140, 40);
+        assert!(screen.contains("Agents"));
+        assert!(screen.contains("Conversation"));
+        assert!(screen.contains("Workspace & Terminal"));
+        assert!(screen.contains("Qwen Coder"));
+        assert!(screen.contains("+ New Agent"));
+        assert!(screen.contains("Mouse:ON"));
+    }
+
+    #[test]
+    fn renders_chat_timeline_with_thinking_and_inline_edit_diff() {
+        let mut app = make_app();
+        app.items.push(ChatItem::User {
+            text: "Fix bug in main.rs".into(),
+        });
+        app.items.push(ChatItem::Assistant {
+            thinking: "Need to check line 2".into(),
+            thinking_expanded: true,
+            text: "Updated `main.rs` cleanly.".into(),
+            streaming: false,
+        });
+        app.items.push(ChatItem::ToolCall {
+            id: "t1".into(),
+            name: "edit".into(),
+            args: json!({
+                "path": "main.rs",
+                "oldText": "let x = 1;\n",
+                "newText": "let x = 2;\n"
+            }),
+            output: "ok".into(),
+            is_error: false,
+            running: false,
+            duration_ms: Some(12),
+            expanded: true,
+        });
+        let screen = render_to_string(&mut app, 140, 40);
+        assert!(screen.contains("Fix bug in main.rs"));
+        assert!(screen.contains("Need to check line 2"));
+        assert!(screen.contains("edit"));
+        assert!(screen.contains("- let x = 1;"));
+        assert!(screen.contains("+ let x = 2;"));
+    }
+
+    #[test]
+    fn renders_inspector_diffs_files_and_tools_tabs() {
+        let mut app = make_app();
+        app.git.branch = Some("main".into());
+        app.git.files = vec![DiffFile {
+            path: "main.rs".into(),
+            status: "M".into(),
+            staged: false,
+            unstaged: true,
+            added: 2,
+            removed: 1,
+            diff_lines: vec![
+                "@@ -1,2 +1,3 @@".into(),
+                "-old line".into(),
+                "+new line".into(),
+            ],
+        }];
+        app.inspector_tab = InspectorTab::Diffs;
+        let s_diffs = render_to_string(&mut app, 140, 40);
+        assert!(s_diffs.contains("yazi"));
+        assert!(s_diffs.contains("main.rs"));
+        assert!(s_diffs.contains("+new line"));
+
+        app.inspector_tab = InspectorTab::Files;
+        let s_files = render_to_string(&mut app, 140, 40);
+        assert!(s_files.contains("fn main()"));
+        assert!(s_files.contains("@mention"));
+
+        app.items.push(ChatItem::ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            args: json!({"command": "cargo test"}),
+            output: "all passed".into(),
+            is_error: false,
+            running: false,
+            duration_ms: Some(99),
+            expanded: false,
+        });
+        app.inspector_tab = InspectorTab::Tools;
+        let s_tools = render_to_string(&mut app, 140, 40);
+        assert!(s_tools.contains("cargo test"));
+        assert!(s_tools.contains("all passed"));
+    }
+
+    #[test]
+    fn renders_all_modals_and_narrow_terminal_without_panic() {
+        let mut app = make_app();
+        app.modal = ActiveModal::ModelPicker { selected: 0 };
+        assert!(render_to_string(&mut app, 120, 34).contains("example/qwen-coder"));
+
+        app.modal = ActiveModal::CommandPalette {
+            query: "model".into(),
+            selected: 0,
+        };
+        assert!(render_to_string(&mut app, 120, 34).contains("Switch Model"));
+
+        for tab in [
+            CustomTab::Rules,
+            CustomTab::Mcp,
+            CustomTab::Extensions,
+            CustomTab::Settings,
+        ] {
+            app.modal = ActiveModal::Customizations { tab, selected: 0 };
+            assert!(render_to_string(&mut app, 120, 34).contains("Customizations"));
+        }
+
+        app.modal = ActiveModal::Help;
+        assert!(render_to_string(&mut app, 120, 34).contains("Keyboard & Mouse Shortcuts"));
+
+        app.open_new_agent_modal();
+        let new_agent_screen = render_to_string(&mut app, 120, 34);
+        assert!(new_agent_screen.contains("+ New Agent"));
+        assert!(new_agent_screen.contains("Branch"));
+        assert!(new_agent_screen.contains("Worktree"));
+        assert!(new_agent_screen.contains("Start Agent in Folder"));
+
+        // Diff comment, git commit, and confirm discard modals
+        app.modal = ActiveModal::DiffComment {
+            file: "main.rs".into(),
+            diff_line: Some("+let x = 1;".into()),
+            input: "rename x".into(),
+        };
+        let dc_screen = render_to_string(&mut app, 120, 34);
+        assert!(dc_screen.contains("Inline Diff Comment: main.rs"));
+        assert!(dc_screen.contains("rename x"));
+
+        app.modal = ActiveModal::GitCommit {
+            message: "feat: clean".into(),
+            staged_count: 2,
+        };
+        let gc_screen = render_to_string(&mut app, 120, 34);
+        assert!(gc_screen.contains("Git Commit"));
+        assert!(gc_screen.contains("2 staged file(s)"));
+
+        app.modal = ActiveModal::ConfirmDiscard {
+            file: "main.rs".into(),
+            is_untracked: false,
+        };
+        assert!(render_to_string(&mut app, 120, 34).contains("Discard Changes?"));
+
+        app.modal = ActiveModal::PermissionPrompt {
+            request_id: json!(1),
+            tool_name: "bash".into(),
+            detail: "cargo test".into(),
+            allow_option_id: "allow_once".into(),
+        };
+        let perm_screen = render_to_string(&mut app, 120, 34);
+        assert!(perm_screen.contains("Tool Permission Request"));
+        assert!(perm_screen.contains("cargo test"));
+
+        // Worktree badge & Turbo permission badge in top bar
+        app.modal = ActiveModal::None;
+        app.git.branch = Some("agent/s2".into());
+        app.git.is_worktree = true;
+        let wt_screen = render_to_string(&mut app, 120, 34);
+        assert!(wt_screen.contains("[WT]"));
+        assert!(wt_screen.contains("Turbo"));
+
+        // Narrow terminal responsive layout (hides sidebar & inspector cleanly)
+        let narrow = render_to_string(&mut app, 60, 18);
+        assert!(narrow.contains("Conversation"));
+    }
+}

@@ -1,0 +1,35 @@
+[package]
+name = "agent-tui"
+version = "0.1.1"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/sebastiendfortier/agent-tui"
+homepage = "https://github.com/sebastiendfortier/agent-tui"
+readme = "README.md"
+description = "Cursor & Antigravity-inspired static Rust TUI for parallel multi-agent CLI sessions"
+keywords = ["tui", "terminal", "ai-agent", "cli", "ratatui"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+ansi-to-tui = "7"
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+dirs = "6"
+futures = "0.3"
+portable-pty = "0.8"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time"] }
+unicode-width = "0.2"
+vt100 = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

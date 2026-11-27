@@ -1,0 +1,742 @@
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct DiffFile {
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub added: usize,
+    pub removed: usize,
+    pub diff_lines: Vec<String>,
+}
+
+impl DiffFile {
+    /// Compact badge showing staged/unstaged state: "S", "M", "S+M", "??", etc.
+    pub fn state_badge(&self) -> String {
+        if self.status == "??" {
+            "??".to_string()
+        } else if self.staged && self.unstaged {
+            "SM".to_string()
+        } else if self.staged {
+            "S ".to_string()
+        } else {
+            self.status.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitSnapshot {
+    pub branch: Option<String>,
+    pub is_worktree: bool,
+    pub files: Vec<DiffFile>,
+    pub total_added: usize,
+    pub total_removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub branch: String,
+    pub repo_root: PathBuf,
+}
+
+pub fn git_repo_root(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+/// Returns true if `dir` is inside a linked git worktree (not the main working tree).
+pub fn is_git_worktree(dir: &Path) -> bool {
+    let git_dir = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let common_dir = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    match (git_dir, common_dir) {
+        (Some(gd), Some(cd)) => {
+            let p1 = std::fs::canonicalize(dir.join(&gd)).unwrap_or_else(|_| PathBuf::from(&gd));
+            let p2 = std::fs::canonicalize(dir.join(&cd)).unwrap_or_else(|_| PathBuf::from(&cd));
+            p1 != p2
+        }
+        _ => false,
+    }
+}
+
+fn sanitize_slug(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "session".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Create an isolated git worktree + dedicated branch for a parallel agent session.
+/// Worktrees are placed in `<repo_parent>/.agent-worktrees/<repo>-<slug>-<ts>` so they stay
+/// on the same filesystem (HPC-friendly, no $HOME quota issues) and never pollute `git status`.
+pub fn create_session_worktree(
+    repo_dir: &Path,
+    base_branch: Option<&str>,
+    label: &str,
+) -> Result<WorktreeInfo> {
+    let repo_root = git_repo_root(repo_dir)
+        .ok_or_else(|| anyhow::anyhow!("{} is not a git repository", repo_dir.display()))?;
+    let canon_root = std::fs::canonicalize(&repo_root).unwrap_or(repo_root);
+    let repo_name = canon_root
+        .file_name()
+        .map(|n| sanitize_slug(&n.to_string_lossy()))
+        .unwrap_or_else(|| "repo".to_string());
+
+    let wt_parent = canon_root
+        .parent()
+        .unwrap_or(&canon_root)
+        .join(".agent-worktrees");
+    std::fs::create_dir_all(&wt_parent)
+        .with_context(|| format!("Failed to create {}", wt_parent.display()))?;
+
+    let slug = sanitize_slug(label);
+    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let pid = std::process::id();
+
+    // Ensure unique branch & directory even if two worktrees are created in the same second
+    let mut attempt = 0u32;
+    let (branch_name, wt_path) = loop {
+        let suffix = if attempt == 0 {
+            format!("{slug}-{ts}-{pid}")
+        } else {
+            format!("{slug}-{ts}-{pid}-{attempt}")
+        };
+        let b = format!("agent/{suffix}");
+        let p = wt_parent.join(format!("{repo_name}-{suffix}"));
+        if !p.exists() {
+            break (b, p);
+        }
+        attempt += 1;
+    };
+
+    let mut cmd = Command::new("git");
+    cmd.args(["worktree", "add", "-b", &branch_name])
+        .arg(&wt_path);
+    if let Some(base) = base_branch.filter(|b| !b.trim().is_empty()) {
+        cmd.arg(base);
+    }
+    let out = cmd
+        .current_dir(&canon_root)
+        .output()
+        .context("Failed to execute `git worktree add`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("git worktree add failed: {stderr}");
+    }
+
+    let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+    Ok(WorktreeInfo {
+        path: canon_wt,
+        branch: branch_name,
+        repo_root: canon_root,
+    })
+}
+
+/// List all worktrees for the repository containing `repo_dir`.
+pub fn list_worktrees(repo_dir: &Path) -> Vec<WorktreeInfo> {
+    let Some(repo_root) = git_repo_root(repo_dir) else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&repo_root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+
+    let mut result = Vec::new();
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch = String::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if let Some(prev) = cur_path.take() {
+                result.push(WorktreeInfo {
+                    path: prev,
+                    branch: std::mem::take(&mut cur_branch),
+                    repo_root: repo_root.clone(),
+                });
+            }
+            cur_path = Some(PathBuf::from(p.trim()));
+            cur_branch.clear();
+        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+            cur_branch = b.trim().to_string();
+        } else if line.trim() == "detached" && cur_branch.is_empty() {
+            cur_branch = "(detached)".to_string();
+        }
+    }
+    if let Some(prev) = cur_path {
+        result.push(WorktreeInfo {
+            path: prev,
+            branch: cur_branch,
+            repo_root,
+        });
+    }
+    result
+}
+
+/// Remove a linked session worktree and prune git worktree metadata.
+pub fn remove_session_worktree(repo_root: &Path, wt_path: &Path, force: bool) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.args(["worktree", "remove"]);
+    if force {
+        cmd.arg("--force");
+    }
+    cmd.arg(wt_path);
+    let out = cmd
+        .current_dir(repo_root)
+        .output()
+        .context("Failed to execute `git worktree remove`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("git worktree remove failed: {stderr}");
+    }
+    let _ = Command::new("git")
+        .args(["worktree", "prune"])
+        .current_dir(repo_root)
+        .output();
+    Ok(())
+}
+
+/// Stage a single file (`git add -- <path>`).
+pub fn stage_file(cwd: &Path, path: &str) -> Result<()> {
+    let out = Command::new("git")
+        .args(["add", "--", path])
+        .current_dir(cwd)
+        .output()
+        .context("Failed to execute `git add`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("git add failed: {stderr}");
+    }
+    Ok(())
+}
+
+/// Unstage a single file (`git reset HEAD -- <path>`, falling back to `git rm --cached` on unborn HEAD).
+pub fn unstage_file(cwd: &Path, path: &str) -> Result<()> {
+    let out = Command::new("git")
+        .args(["reset", "HEAD", "--", path])
+        .current_dir(cwd)
+        .output()
+        .context("Failed to execute `git reset HEAD`")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    // Fallback for repos with no commits yet (unborn HEAD)
+    let rm_out = Command::new("git")
+        .args(["rm", "--cached", "--", path])
+        .current_dir(cwd)
+        .output()
+        .context("Failed to execute `git rm --cached`")?;
+    if !rm_out.status.success() {
+        let stderr = String::from_utf8_lossy(&rm_out.stderr).trim().to_string();
+        anyhow::bail!("unstage failed: {stderr}");
+    }
+    Ok(())
+}
+
+/// Stage all changes (`git add -A`).
+pub fn stage_all(cwd: &Path) -> Result<()> {
+    let out = Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(cwd)
+        .output()
+        .context("Failed to execute `git add -A`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("git add -A failed: {stderr}");
+    }
+    Ok(())
+}
+
+/// Discard unstaged changes for a single file (or delete if untracked).
+pub fn discard_file_changes(cwd: &Path, path: &str, is_untracked: bool) -> Result<()> {
+    if is_untracked {
+        let full = cwd.join(path);
+        if full.is_dir() {
+            std::fs::remove_dir_all(&full)
+                .with_context(|| format!("Failed to remove {}", full.display()))?;
+        } else if full.exists() {
+            std::fs::remove_file(&full)
+                .with_context(|| format!("Failed to remove {}", full.display()))?;
+        }
+        return Ok(());
+    }
+    let out = Command::new("git")
+        .args(["checkout", "--", path])
+        .current_dir(cwd)
+        .output()
+        .context("Failed to execute `git checkout --`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("git checkout -- failed: {stderr}");
+    }
+    Ok(())
+}
+
+/// Commit staged changes with `message`, returning the first line of git's summary output.
+pub fn git_commit(cwd: &Path, message: &str) -> Result<String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Commit message cannot be empty");
+    }
+    let out = Command::new("git")
+        .args(["commit", "-m", trimmed])
+        .current_dir(cwd)
+        .output()
+        .context("Failed to execute `git commit`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        anyhow::bail!("git commit failed: {detail}");
+    }
+    let summary = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("Committed")
+        .trim()
+        .to_string();
+    Ok(summary)
+}
+
+/// Format an inline diff review comment cleanly so it can be inserted into the prompt composer.
+pub fn format_diff_review_comment(file: &str, diff_line: Option<&str>, comment: &str) -> String {
+    let c = comment.trim();
+    match diff_line.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(line) => format!("[Review on @{file} | `{line}`]: {c}\n"),
+        None => format!("[Review on @{file}]: {c}\n"),
+    }
+}
+
+pub fn collect_git_snapshot(cwd: &Path) -> GitSnapshot {
+    let branch = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if branch.is_none() {
+        return GitSnapshot::default();
+    }
+
+    let is_worktree = is_git_worktree(cwd);
+
+    let status_out = Command::new("git")
+        .args(["status", "--porcelain=v1", "-uall"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    let mut files = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+
+    for line in status_out.lines().take(60) {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = &line[..2];
+        let x_ch = xy.chars().next().unwrap_or(' ');
+        let y_ch = xy.chars().nth(1).unwrap_or(' ');
+        let staged = x_ch != ' ' && x_ch != '?';
+        let unstaged = y_ch != ' ' || xy == "??";
+
+        let code = xy.trim().to_string();
+        let path = line[3..].trim().trim_matches('"').to_string();
+        if path.is_empty() {
+            continue;
+        }
+
+        let diff_text = if code == "??" {
+            // Untracked file: synthesize added lines preview
+            let full = cwd.join(&path);
+            std::fs::read_to_string(&full)
+                .ok()
+                .map(|c| {
+                    let mut out = vec![format!("+++ b/{path}")];
+                    for l in c.lines().take(120) {
+                        out.push(format!("+{l}"));
+                    }
+                    out
+                })
+                .unwrap_or_else(|| vec![format!("(new file: {path})")])
+        } else {
+            let out = Command::new("git")
+                .args(["diff", "HEAD", "--", &path])
+                .current_dir(cwd)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            if out.is_empty() {
+                let staged_out = Command::new("git")
+                    .args(["diff", "--cached", "--", &path])
+                    .current_dir(cwd)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                staged_out
+                    .lines()
+                    .take(200)
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                out.lines().take(200).map(|s| s.to_string()).collect()
+            }
+        };
+
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for dl in &diff_text {
+            if dl.starts_with('+') && !dl.starts_with("+++") {
+                added += 1;
+            } else if dl.starts_with('-') && !dl.starts_with("---") {
+                removed += 1;
+            }
+        }
+        total_added += added;
+        total_removed += removed;
+
+        files.push(DiffFile {
+            path,
+            status: if code.is_empty() {
+                "M".to_string()
+            } else {
+                code
+            },
+            staged,
+            unstaged,
+            added,
+            removed,
+            diff_lines: diff_text,
+        });
+    }
+
+    GitSnapshot {
+        branch,
+        is_worktree,
+        files,
+        total_added,
+        total_removed,
+    }
+}
+
+/// Fast, bounded workspace file list for `@file` mentions and the Files inspector tab.
+/// Reuses `rg --files` (from `shell-tools`) first, then `git ls-files`, then a bounded Rust walk.
+pub fn scan_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
+    if let Ok(out) = Command::new("rg")
+        .args([
+            "--files",
+            "--hidden",
+            "--glob",
+            "!.git",
+            "--glob",
+            "!target",
+            "--glob",
+            "!dist",
+            "--glob",
+            "!node_modules",
+        ])
+        .current_dir(cwd)
+        .output()
+    {
+        if out.status.success() {
+            let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(limit)
+                .map(|s| s.to_string())
+                .collect();
+            if !files.is_empty() {
+                files.sort();
+                return files;
+            }
+        }
+    }
+
+    // Fallback: `git ls-files` if inside a git repo
+    if let Ok(out) = Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .current_dir(cwd)
+        .output()
+    {
+        if out.status.success() {
+            let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(limit)
+                .map(|s| s.to_string())
+                .collect();
+            if !files.is_empty() {
+                return files;
+            }
+        }
+    }
+
+    // Fallback: shallow walk skipping heavy dirs
+    let mut out = Vec::new();
+    walk_dir(cwd, cwd, 0, 4, limit, &mut out);
+    out.sort();
+    out
+}
+
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    limit: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > max_depth || out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if matches!(
+            name_s.as_ref(),
+            ".git" | "target" | "node_modules" | ".pixi" | "__pycache__" | ".venv"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            walk_dir(root, &path, depth + 1, max_depth, limit, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.display().to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_repo(tag: &str, with_initial_commit: bool) -> (PathBuf, PathBuf) {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sandbox = std::env::temp_dir().join(format!(
+            "agent-tui-git-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            seq
+        ));
+        let repo = sandbox.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test User"]);
+        if with_initial_commit {
+            fs::write(repo.join("hello.txt"), "line 1\nline 2\n").unwrap();
+            run(&["add", "hello.txt"]);
+            run(&["commit", "-m", "initial commit"]);
+        }
+        (sandbox, repo)
+    }
+
+    #[test]
+    fn worktree_lifecycle_isolates_parallel_sessions_without_polluting_main_repo() {
+        let (sandbox, repo) = temp_repo("wt", true);
+        assert!(git_repo_root(&repo).is_some());
+        assert!(!is_git_worktree(&repo));
+
+        // Create two parallel worktrees from main
+        let wt1 = create_session_worktree(&repo, Some("main"), "agent-1").expect("wt1");
+        let wt2 = create_session_worktree(&repo, Some("main"), "agent-2").expect("wt2");
+        assert_ne!(wt1.path, wt2.path);
+        assert_ne!(wt1.branch, wt2.branch);
+        assert!(wt1.branch.starts_with("agent/"));
+        assert!(is_git_worktree(&wt1.path));
+        assert!(is_git_worktree(&wt2.path));
+
+        // Edit file in wt1 only — main repo & wt2 must remain clean and unchanged!
+        fs::write(wt1.path.join("hello.txt"), "modified in wt1\n").unwrap();
+        let main_snap = collect_git_snapshot(&repo);
+        assert!(!main_snap.is_worktree);
+        assert!(
+            main_snap.files.is_empty(),
+            "main repo should not be polluted by worktrees"
+        );
+
+        let wt1_snap = collect_git_snapshot(&wt1.path);
+        assert!(wt1_snap.is_worktree);
+        assert_eq!(wt1_snap.files.len(), 1);
+        assert_eq!(wt1_snap.files[0].path, "hello.txt");
+
+        let wt2_snap = collect_git_snapshot(&wt2.path);
+        assert!(wt2_snap.is_worktree);
+        assert!(wt2_snap.files.is_empty());
+
+        // List worktrees includes main + wt1 + wt2
+        let all = list_worktrees(&repo);
+        assert_eq!(all.len(), 3);
+
+        // Clean worktree wt2 removes without force; dirty wt1 requires force
+        remove_session_worktree(&repo, &wt2.path, false).expect("remove clean wt2");
+        assert!(!wt2.path.exists());
+        assert!(remove_session_worktree(&repo, &wt1.path, false).is_err());
+        remove_session_worktree(&repo, &wt1.path, true).expect("force remove dirty wt1");
+        assert!(!wt1.path.exists());
+        assert_eq!(list_worktrees(&repo).len(), 1);
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn stage_unstage_discard_and_commit_flow() {
+        let (sandbox, repo) = temp_repo("diff-actions", true);
+
+        // Modify tracked file + create untracked file
+        fs::write(repo.join("hello.txt"), "line 1\nline 2 changed\nline 3\n").unwrap();
+        fs::write(repo.join("new.txt"), "brand new\n").unwrap();
+
+        let snap = collect_git_snapshot(&repo);
+        assert_eq!(snap.files.len(), 2);
+        let hello = snap.files.iter().find(|f| f.path == "hello.txt").unwrap();
+        assert!(!hello.staged && hello.unstaged);
+        assert_eq!(hello.state_badge(), "M");
+        let newf = snap.files.iter().find(|f| f.path == "new.txt").unwrap();
+        assert!(!newf.staged && newf.unstaged);
+        assert_eq!(newf.state_badge(), "??");
+
+        // Stage hello.txt -> staged only
+        stage_file(&repo, "hello.txt").unwrap();
+        let snap2 = collect_git_snapshot(&repo);
+        let hello2 = snap2.files.iter().find(|f| f.path == "hello.txt").unwrap();
+        assert!(hello2.staged && !hello2.unstaged);
+        assert_eq!(hello2.state_badge(), "S ");
+
+        // Further edit hello.txt -> both staged & unstaged ("SM")
+        fs::write(
+            repo.join("hello.txt"),
+            "line 1\nline 2 changed\nline 3\nline 4\n",
+        )
+        .unwrap();
+        let snap3 = collect_git_snapshot(&repo);
+        let hello3 = snap3.files.iter().find(|f| f.path == "hello.txt").unwrap();
+        assert!(hello3.staged && hello3.unstaged);
+        assert_eq!(hello3.state_badge(), "SM");
+
+        // Unstage hello.txt
+        unstage_file(&repo, "hello.txt").unwrap();
+        let snap4 = collect_git_snapshot(&repo);
+        let hello4 = snap4.files.iter().find(|f| f.path == "hello.txt").unwrap();
+        assert!(!hello4.staged && hello4.unstaged);
+
+        // Discard untracked new.txt
+        discard_file_changes(&repo, "new.txt", true).unwrap();
+        assert!(!repo.join("new.txt").exists());
+
+        // Empty commit message rejected; nothing staged rejected
+        assert!(git_commit(&repo, "   ").is_err());
+        assert!(git_commit(&repo, "should fail nothing staged").is_err());
+
+        // Stage all & commit
+        stage_all(&repo).unwrap();
+        let summary = git_commit(&repo, "feat: update hello").unwrap();
+        assert!(summary.contains("feat: update hello"));
+        assert!(collect_git_snapshot(&repo).files.is_empty());
+
+        // Modify and discard tracked file
+        fs::write(repo.join("hello.txt"), "oops\n").unwrap();
+        discard_file_changes(&repo, "hello.txt", false).unwrap();
+        assert!(collect_git_snapshot(&repo).files.is_empty());
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn unstage_works_on_unborn_head_and_formats_review_comments() {
+        let (sandbox, repo) = temp_repo("unborn", false);
+        fs::write(repo.join("first.rs"), "fn main() {}\n").unwrap();
+        stage_file(&repo, "first.rs").unwrap();
+        unstage_file(&repo, "first.rs").unwrap();
+
+        let with_line =
+            format_diff_review_comment("src/app.rs", Some("+let x = 2;"), "avoid magic number");
+        assert_eq!(
+            with_line,
+            "[Review on @src/app.rs | `+let x = 2;`]: avoid magic number\n"
+        );
+        let without_line = format_diff_review_comment("src/app.rs", None, "looks good");
+        assert_eq!(without_line, "[Review on @src/app.rs]: looks good\n");
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+}

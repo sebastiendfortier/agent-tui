@@ -1,0 +1,1764 @@
+mod app;
+mod backend;
+mod config;
+mod external;
+mod git;
+mod markdown;
+mod pi;
+mod preview;
+mod scheduler;
+mod session_store;
+mod terminal;
+mod theme;
+mod ui;
+
+use anyhow::Result;
+use app::{
+    ActiveModal, App, ChatItem, CustomTab, DragTarget, ExternalTool, FocusPane, InspectorTab,
+    PendingAction, THINKING_LEVELS,
+};
+use backend::{
+    cycle_available_backend, detect_installed_backends, resolve_startup_backend, AgentHandle,
+    BackendKind,
+};
+use clap::Parser;
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use futures::StreamExt;
+use pi::rpc::RpcEvent;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::Terminal;
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
+use theme::set_theme_preset;
+use tokio::sync::mpsc;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "agent-tui",
+    version,
+    about = "Sleek Cursor/Antigravity-style Rust-musl TUI supporting pi, agy-cli, opencode, cursor-agent, claude & codex"
+)]
+struct Cli {
+    /// Workspace directory (defaults to current directory)
+    #[arg(long, short = 'C')]
+    cwd: Option<PathBuf>,
+
+    /// Agent CLI backend: pi (default), agy, opencode, cursor, claude, codex
+    #[arg(long, short = 'b')]
+    backend: Option<String>,
+
+    /// Explicit path to backend binary (auto-discovers by default)
+    #[arg(long)]
+    pi_bin: Option<PathBuf>,
+
+    /// Initial model ID or pattern (optional; uses backend default or AGENT_TUI_DEFAULT_MODEL)
+    #[arg(long, short = 'm')]
+    model: Option<String>,
+
+    /// Initial thinking level (off, minimal, low, medium, high)
+    #[arg(long, short = 't')]
+    thinking: Option<String>,
+
+    /// Resume a specific session file or ID
+    #[arg(long, short = 's')]
+    session: Option<String>,
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let cwd = match cli.cwd {
+        Some(p) => std::fs::canonicalize(&p).unwrap_or(p),
+        None => std::env::current_dir()?,
+    };
+    let cfg = config::AppConfig::load();
+    let explicit_backend = cli.backend.as_deref().and_then(BackendKind::parse_name);
+    let initial_backend = if cli.pi_bin.is_some() {
+        explicit_backend.unwrap_or(cfg.default_backend)
+    } else {
+        let installed = detect_installed_backends();
+        resolve_startup_backend(
+            explicit_backend,
+            config::default_backend_from_env(),
+            cfg.default_backend,
+            &installed,
+        )?
+    };
+    let initial_model = cli.model.or_else(|| {
+        if !cfg.default_model.trim().is_empty() {
+            Some(cfg.default_model.clone())
+        } else {
+            None
+        }
+    });
+
+    let (event_tx, mut rpc_rx) = mpsc::unbounded_channel::<(String, RpcEvent)>();
+    let initial_key = "s1".to_string();
+
+    let (initial_handle, bin_path) = AgentHandle::spawn(
+        initial_backend,
+        cli.pi_bin.as_deref(),
+        &cwd,
+        cli.session.as_deref(),
+        initial_model.as_deref(),
+        cli.thinking.as_deref(),
+        cfg.permission_policy,
+        initial_key.clone(),
+        event_tx.clone(),
+    )
+    .await?;
+
+    let mut clients: HashMap<String, AgentHandle> = HashMap::new();
+    clients.insert(initial_key, initial_handle);
+
+    // Install panic hook to always restore terminal cleanly
+    let orig_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        orig_hook(info);
+    }));
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let mut app = App::new(cwd, bin_path.display().to_string());
+    app.backend = initial_backend;
+    let mut events = EventStream::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(90));
+
+    let run_res: Result<()> = loop {
+        terminal.draw(|f| ui::render(f, &mut app))?;
+
+        // Re-render rich file preview (lume/bat/chafa) at exact panel dimensions when resized
+        if app.show_inspector
+            && app.inspector_tab == InspectorTab::Files
+            && app.dragging == DragTarget::None
+            && app.hits.inspector_rect.width > 0
+            && app.file_preview_needs_refresh()
+        {
+            app.load_selected_file_preview();
+            terminal.draw(|f| ui::render(f, &mut app))?;
+        }
+
+        // Drain any pending actions triggered by UI events
+        let actions: Vec<PendingAction> = std::mem::take(&mut app.pending_actions);
+        for act in actions {
+            match act {
+                PendingAction::SendPrompt(msg) => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        if let Err(e) = client.prompt(&msg).await {
+                            app.toast(format!("Send failed: {e}"));
+                            app.is_streaming = false;
+                        }
+                    }
+                }
+                PendingAction::Steer(msg) => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        if let Err(e) = client.steer(&msg).await {
+                            app.toast(format!("Steer failed: {e}"));
+                        }
+                    }
+                }
+                PendingAction::Abort => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        let _ = client.abort().await;
+                    }
+                }
+                PendingAction::SetModel { provider, model_id } => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        if let Err(e) = client.set_model(&provider, &model_id).await {
+                            app.toast(format!("Model switch failed: {e}"));
+                        }
+                    }
+                }
+                PendingAction::SetThinking(level) => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        let _ = client.set_thinking_level(&level).await;
+                    }
+                }
+                PendingAction::NewSession => {
+                    app.save_active_session();
+                    app.persist_active_session();
+                    let new_key = app.alloc_session_key();
+                    match AgentHandle::spawn(
+                        app.backend,
+                        None,
+                        &app.cwd,
+                        None,
+                        if app.backend == BackendKind::Pi {
+                            Some(app.config.default_model.as_str())
+                        } else {
+                            None
+                        },
+                        None,
+                        app.permission_policy,
+                        new_key.clone(),
+                        event_tx.clone(),
+                    )
+                    .await
+                    {
+                        Ok((handle, _)) => {
+                            clients.insert(new_key.clone(), handle);
+                            app.active_unified_id = app.alloc_unified_id(&new_key);
+                            app.active_backend_session_id = None;
+                            app.active_session_key = new_key;
+                        }
+                        Err(e) => app.toast(format!("New session failed: {e}")),
+                    }
+                }
+                PendingAction::StartNewAgent {
+                    backend: target_backend,
+                    cwd: target_cwd,
+                    branch,
+                    use_worktree,
+                    model_id,
+                    mode,
+                    thinking,
+                } => {
+                    let dir = std::fs::canonicalize(&target_cwd).unwrap_or(target_cwd);
+                    if !dir.is_dir() {
+                        app.toast(format!("Folder does not exist: {}", dir.display()));
+                        continue;
+                    }
+                    // Keep the previous session alive & running in background!
+                    app.save_active_session();
+                    app.persist_active_session();
+                    let new_key = app.alloc_session_key();
+
+                    let (spawn_dir, worktree_repo, wt_branch) = if use_worktree
+                        && git::git_repo_root(&dir).is_some()
+                    {
+                        match git::create_session_worktree(&dir, branch.as_deref(), &new_key) {
+                            Ok(wt) => (wt.path, Some(wt.repo_root), Some(wt.branch)),
+                            Err(e) => {
+                                app.toast(format!("Worktree failed ({e}), using shared folder"));
+                                (dir.clone(), None, None)
+                            }
+                        }
+                    } else {
+                        if let Some(ref br) = branch {
+                            let current_br = git::collect_git_snapshot(&dir).branch;
+                            if current_br.as_deref() != Some(br.as_str()) {
+                                if let Err(e) = external::checkout_git_branch(&dir, br) {
+                                    app.toast(format!("{e}"));
+                                }
+                            }
+                        }
+                        (dir.clone(), None, None)
+                    };
+
+                    let model_arg = if target_backend == BackendKind::Pi {
+                        model_id.as_deref()
+                    } else {
+                        None
+                    };
+
+                    match AgentHandle::spawn(
+                        target_backend,
+                        None,
+                        &spawn_dir,
+                        None,
+                        model_arg,
+                        Some(thinking.as_str()),
+                        app.permission_policy,
+                        new_key.clone(),
+                        event_tx.clone(),
+                    )
+                    .await
+                    {
+                        Ok((new_handle, new_bin)) => {
+                            clients.insert(new_key.clone(), new_handle);
+                            app.active_unified_id = app.alloc_unified_id(&new_key);
+                            app.active_backend_session_id = None;
+                            app.active_session_key = new_key;
+                            app.backend = target_backend;
+                            app.pi_bin_label = new_bin.display().to_string();
+                            app.active_worktree_repo = worktree_repo;
+                            app.cwd = spawn_dir.clone();
+                            app.agent_mode = mode;
+                            app.items.clear();
+                            app.is_streaming = false;
+                            app.chat_scroll = 0;
+                            app.chat_auto_scroll = true;
+                            app.active_session_path = None;
+                            app.terminal = None;
+                            app.pin_workspace(dir.clone());
+                            app.refresh_git_and_files();
+                            app.focus = FocusPane::Composer;
+                            if let Some(ref b) = wt_branch {
+                                app.toast(format!(
+                                    "Started {} in isolated worktree [{}]",
+                                    target_backend.label(),
+                                    b
+                                ));
+                            } else {
+                                app.toast(format!(
+                                    "Started {} in {}",
+                                    target_backend.label(),
+                                    spawn_dir.display()
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            app.toast(format!("Failed to start {}: {e}", target_backend.label()))
+                        }
+                    }
+                }
+                PendingAction::CopyText(text) => {
+                    if let Err(e) = external::copy_to_clipboard_osc52(&text) {
+                        app.toast(format!("Copy failed: {e}"));
+                    } else {
+                        app.toast("Copied to local clipboard (OSC 52)");
+                    }
+                }
+                PendingAction::ToggleMouseCapture => {
+                    app.mouse_capture = !app.mouse_capture;
+                    if app.mouse_capture {
+                        let _ = execute!(io::stdout(), EnableMouseCapture);
+                        app.toast("Mouse capture ON (drag borders, hover tooltips, click)");
+                    } else {
+                        let _ = execute!(io::stdout(), DisableMouseCapture);
+                        app.toast("Mouse capture OFF (native click-drag select & right-click paste; F9 to restore)");
+                    }
+                }
+                PendingAction::SetPermissionPolicy(pol) => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        client.set_permission_policy(pol).await;
+                    }
+                }
+                PendingAction::RespondPermission {
+                    request_id,
+                    option_id,
+                } => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        let _ = client
+                            .respond_permission(request_id, option_id.as_deref())
+                            .await;
+                    }
+                }
+                PendingAction::Notify(msg) => {
+                    let _ = external::send_terminal_notification(&msg);
+                }
+                PendingAction::SwitchSession {
+                    path,
+                    cwd,
+                    backend: target_backend,
+                    is_unified,
+                    backend_session_id,
+                    worktree_path,
+                    model_id,
+                } => {
+                    app.save_active_session();
+                    app.persist_active_session();
+                    let new_key = app.alloc_session_key();
+                    let spawn_dir = worktree_path.filter(|p| p.is_dir()).unwrap_or(cwd);
+                    let resume_arg = if is_unified {
+                        backend_session_id.clone()
+                    } else {
+                        Some(path.display().to_string())
+                    };
+                    match AgentHandle::spawn(
+                        target_backend,
+                        None,
+                        &spawn_dir,
+                        resume_arg.as_deref(),
+                        model_id.as_deref(),
+                        None,
+                        app.permission_policy,
+                        new_key.clone(),
+                        event_tx.clone(),
+                    )
+                    .await
+                    {
+                        Ok((new_handle, new_bin)) => {
+                            clients.insert(new_key.clone(), new_handle);
+                            app.active_session_key = new_key;
+                            app.backend = target_backend;
+                            app.pi_bin_label = new_bin.display().to_string();
+                        }
+                        Err(e) => {
+                            app.toast(format!("Resume {} failed: {e}", target_backend.label()));
+                        }
+                    }
+                }
+                PendingAction::Compact => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        let _ = client.compact().await;
+                    }
+                }
+                PendingAction::RenameSession(name) => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        let _ = client.set_session_name(&name).await;
+                    }
+                }
+                PendingAction::RefreshState => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        let _ = client.get_state().await;
+                    }
+                }
+                PendingAction::RunExternal(tool) => {
+                    // Cleanly suspend TUI so fzf / yazi / delta / nvim take full control
+                    restore_terminal();
+                    match tool {
+                        ExternalTool::FzfMention => {
+                            match external::pick_file_fzf(&app.cwd, &app.tools) {
+                                Ok(Some(path)) => {
+                                    app.focus = FocusPane::Composer;
+                                    for ch in format!("@{path} ").chars() {
+                                        app.insert_char(ch);
+                                    }
+                                    app.toast(format!("Attached @{path}"));
+                                }
+                                Ok(None) => {}
+                                Err(e) => app.toast(format!("{e}")),
+                            }
+                        }
+                        ExternalTool::Yazi => {
+                            let yazi_dir = if app.workspaces.is_empty() {
+                                dirs::home_dir().unwrap_or_else(|| app.cwd.clone())
+                            } else {
+                                app.cwd.clone()
+                            };
+                            match external::open_yazi(&yazi_dir, &app.tools) {
+                                Ok(Some(path)) => {
+                                    app.focus = FocusPane::Composer;
+                                    for ch in format!("@{path} ").chars() {
+                                        app.insert_char(ch);
+                                    }
+                                    app.toast(format!("Selected @{path}"));
+                                }
+                                Ok(None) => app.refresh_git_and_files(),
+                                Err(e) => app.toast(format!("{e}")),
+                            }
+                        }
+                        ExternalTool::DeltaDiff(file) => {
+                            if let Err(e) =
+                                external::open_delta_diff(&app.cwd, file.as_deref(), &app.tools)
+                            {
+                                app.toast(format!("{e}"));
+                            }
+                        }
+                        ExternalTool::Editor(file) => {
+                            if let Err(e) = external::open_in_editor(&app.cwd, &file, &app.tools) {
+                                app.toast(format!("{e}"));
+                            }
+                            app.refresh_git_and_files();
+                        }
+                        ExternalTool::BatPreview(file) => {
+                            if let Err(e) = external::open_bat_preview(&app.cwd, &file, &app.tools)
+                            {
+                                app.toast(format!("{e}"));
+                            }
+                        }
+                        ExternalTool::BrowseFolderFzf(start) => {
+                            match external::pick_folder_fzf(&start, &app.tools) {
+                                Ok(Some(chosen)) => {
+                                    let branches =
+                                        external::list_git_branches(std::path::Path::new(&chosen));
+                                    if let ActiveModal::NewAgent(ref mut form) = app.modal {
+                                        form.folder = chosen;
+                                        form.branches = branches;
+                                        form.branch_idx = 0;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => app.toast(format!("{e}")),
+                            }
+                        }
+                        ExternalTool::BrowseFolderYazi(start) => {
+                            match external::pick_folder_yazi(&start, &app.tools) {
+                                Ok(Some(chosen)) => {
+                                    let branches =
+                                        external::list_git_branches(std::path::Path::new(&chosen));
+                                    if let ActiveModal::NewAgent(ref mut form) = app.modal {
+                                        form.folder = chosen;
+                                        form.branches = branches;
+                                        form.branch_idx = 0;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => app.toast(format!("{e}")),
+                            }
+                        }
+                    }
+                    let _ = enable_raw_mode();
+                    let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
+                    if app.mouse_capture {
+                        let _ = execute!(io::stdout(), EnableMouseCapture);
+                    }
+                    let _ = terminal.clear();
+                }
+            }
+        }
+
+        if app.should_quit {
+            break Ok(());
+        }
+
+        tokio::select! {
+            _ = ticker.tick() => {
+                app.tick = app.tick.wrapping_add(1);
+                app.poll_scheduler();
+            }
+            Some((sk, ev)) = rpc_rx.recv() => {
+                app.handle_rpc_event_for(&sk, ev);
+            }
+            Some(Ok(term_ev)) = events.next() => {
+                match term_ev {
+                    Event::Key(key) => handle_key(&mut app, key),
+                    Event::Mouse(mouse) => {
+                        let size = terminal.size().unwrap_or_default();
+                        handle_mouse(&mut app, mouse, size.width, size.height);
+                    }
+                    Event::Paste(text) => {
+                        if app.modal == ActiveModal::None {
+                            app.focus = FocusPane::Composer;
+                            for ch in text.chars() {
+                                if ch != '\r' {
+                                    app.insert_char(ch);
+                                }
+                            }
+                        }
+                    }
+                    Event::Resize(_, _) => {}
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    app.persist_active_session();
+    for client in clients.values() {
+        client.shutdown().await;
+    }
+    restore_terminal();
+    run_res
+}
+
+fn handle_key(app: &mut App, key: KeyEvent) {
+    // Global quit
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('c'))
+    {
+        if key.code == KeyCode::Char('c') && app.is_streaming {
+            app.pending_actions.push(PendingAction::Abort);
+            app.toast("Stopping agent…");
+            return;
+        }
+        app.should_quit = true;
+        return;
+    }
+
+    // Active modal intercepts all keys
+    if app.modal != ActiveModal::None {
+        handle_modal_key(app, key);
+        return;
+    }
+
+    // Global shortcuts
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('k') | KeyCode::Char('p') => {
+                app.modal = ActiveModal::CommandPalette {
+                    query: String::new(),
+                    selected: 0,
+                };
+                return;
+            }
+            KeyCode::Char('m') => {
+                app.open_model_picker();
+                return;
+            }
+            KeyCode::Char('t') => {
+                app.cycle_thinking();
+                return;
+            }
+            KeyCode::Char('b') => {
+                app.show_sidebar = !app.show_sidebar;
+                return;
+            }
+            KeyCode::Char('r') => {
+                app.show_inspector = !app.show_inspector;
+                if app.show_inspector {
+                    app.refresh_git_and_files();
+                }
+                return;
+            }
+            KeyCode::Char('n') => {
+                app.open_new_agent_modal();
+                return;
+            }
+            KeyCode::Char('f') => {
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::FzfMention));
+                return;
+            }
+            KeyCode::Char('e') => {
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::Yazi));
+                return;
+            }
+            KeyCode::Char(',') => {
+                app.open_customizations();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::Char('1') => {
+                app.show_sidebar = true;
+                app.focus = FocusPane::Sidebar;
+                return;
+            }
+            KeyCode::Char('2') => {
+                app.focus = FocusPane::Chat;
+                return;
+            }
+            KeyCode::Char('3') => {
+                app.show_inspector = true;
+                app.focus = FocusPane::Inspector;
+                return;
+            }
+            KeyCode::Char('m') => {
+                app.open_model_picker();
+                return;
+            }
+            KeyCode::Char('b') => {
+                app.show_sidebar = !app.show_sidebar;
+                return;
+            }
+            KeyCode::Char(',') => {
+                app.open_customizations();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    match key.code {
+        KeyCode::F(1) => {
+            app.modal = ActiveModal::Help;
+            return;
+        }
+        KeyCode::F(2) => {
+            app.toggle_all_thinking();
+            return;
+        }
+        KeyCode::F(3) => {
+            app.toggle_all_tools();
+            return;
+        }
+        KeyCode::F(4) => {
+            app.open_model_picker();
+            return;
+        }
+        KeyCode::F(5) => {
+            app.refresh_git_and_files();
+            app.refresh_sessions();
+            app.toast("Refreshed workspace");
+            return;
+        }
+        KeyCode::F(6) => {
+            app.open_customizations();
+            return;
+        }
+        KeyCode::F(9) => {
+            app.pending_actions.push(PendingAction::ToggleMouseCapture);
+            return;
+        }
+        KeyCode::BackTab => {
+            app.agent_mode = app.agent_mode.next();
+            app.toast(format!("Mode: {}", app.agent_mode.label()));
+            return;
+        }
+        KeyCode::Esc => {
+            if !app.completion_items.is_empty() {
+                app.completion_items.clear();
+                app.completion_trigger = None;
+            } else if app.sidebar_filtering {
+                app.sidebar_filtering = false;
+                app.sidebar_filter.clear();
+            } else if app.is_streaming {
+                app.pending_actions.push(PendingAction::Abort);
+                app.toast("Stopping agent…");
+            } else {
+                app.focus = FocusPane::Composer;
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // Interactive embedded login terminal captures all normal keys when focused
+    if app.focus == FocusPane::Inspector && app.inspector_tab == InspectorTab::Terminal {
+        if key.code == KeyCode::Esc {
+            app.focus = FocusPane::Composer;
+            return;
+        }
+        if let Some(ref mut term) = app.terminal {
+            term.send_key(key);
+        }
+        return;
+    }
+
+    // Pane-specific keys
+    match app.focus {
+        FocusPane::Composer => handle_composer_key(app, key),
+        FocusPane::Sidebar => handle_sidebar_key(app, key),
+        FocusPane::Chat => handle_chat_key(app, key),
+        FocusPane::Inspector => handle_inspector_key(app, key),
+    }
+}
+
+fn handle_composer_key(app: &mut App, key: KeyEvent) {
+    // Handle completion popup navigation first
+    if !app.completion_items.is_empty() {
+        match key.code {
+            KeyCode::Down => {
+                app.completion_selected =
+                    (app.completion_selected + 1) % app.completion_items.len();
+                return;
+            }
+            KeyCode::Up => {
+                app.completion_selected = if app.completion_selected == 0 {
+                    app.completion_items.len() - 1
+                } else {
+                    app.completion_selected - 1
+                };
+                return;
+            }
+            KeyCode::Tab => {
+                app.accept_completion();
+                return;
+            }
+            KeyCode::Enter
+                if !key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                if app.completion_trigger.map(|(_, c)| c) == Some('@') {
+                    app.accept_completion();
+                    return;
+                }
+                // For slash commands, accept and immediately execute if no trailing space
+                if app.accept_completion() && !app.input.ends_with("  ") {
+                    let trimmed = app.input.trim();
+                    if !trimmed.starts_with("/rename") {
+                        app.submit_composer();
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match key.code {
+        KeyCode::Enter => {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT)
+                || key.modifiers.contains(KeyModifiers::SHIFT)
+            {
+                app.insert_char('\n');
+            } else {
+                app.submit_composer();
+            }
+        }
+        // In legacy SSH/tmux terminals, Ctrl+Enter often arrives as Ctrl+J (\n)
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.insert_char('\n');
+        }
+        KeyCode::Backspace => app.backspace(),
+        KeyCode::Delete => app.delete_char(),
+        KeyCode::Left => app.move_cursor_left(),
+        KeyCode::Right => app.move_cursor_right(),
+        KeyCode::Up if !app.input.contains('\n') => app.history_up(),
+        KeyCode::Down if !app.input.contains('\n') => app.history_down(),
+        KeyCode::Home => app.cursor = 0,
+        KeyCode::End => app.cursor = app.input.len(),
+        KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.delete_prev_word();
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.clear_input();
+        }
+        KeyCode::PageUp => {
+            app.chat_auto_scroll = false;
+            app.chat_scroll = app.chat_scroll.saturating_sub(10);
+        }
+        KeyCode::PageDown => {
+            app.chat_scroll = app.chat_scroll.saturating_add(10);
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.insert_char(c);
+        }
+        _ => {}
+    }
+}
+
+fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
+    if app.sidebar_filtering {
+        match key.code {
+            KeyCode::Enter => app.sidebar_filtering = false,
+            KeyCode::Backspace => {
+                app.sidebar_filter.pop();
+                app.sidebar_selected = 0;
+            }
+            KeyCode::Char(c) => {
+                app.sidebar_filter.push(c);
+                app.sidebar_selected = 0;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let rows = app.visible_sidebar_rows();
+    match key.code {
+        KeyCode::Char('/') => {
+            app.sidebar_filtering = true;
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if !rows.is_empty() {
+                app.sidebar_selected = (app.sidebar_selected + 1).min(rows.len() - 1);
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.sidebar_selected = app.sidebar_selected.saturating_sub(1);
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if let Some(row) = rows.get(app.sidebar_selected).cloned() {
+                app.activate_sidebar_row(row);
+            }
+        }
+        KeyCode::Char('x') | KeyCode::Delete => {
+            if let Some(app::SidebarRow::Workspace { group_idx }) = rows.get(app.sidebar_selected) {
+                app.remove_workspace(*group_idx);
+            }
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            app.focus = FocusPane::Composer;
+        }
+        _ => {}
+    }
+}
+
+fn handle_chat_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.chat_auto_scroll = false;
+            app.chat_scroll = app.chat_scroll.saturating_add(3);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.chat_auto_scroll = false;
+            app.chat_scroll = app.chat_scroll.saturating_sub(3);
+        }
+        KeyCode::PageDown => {
+            app.chat_auto_scroll = false;
+            app.chat_scroll = app.chat_scroll.saturating_add(15);
+        }
+        KeyCode::PageUp => {
+            app.chat_auto_scroll = false;
+            app.chat_scroll = app.chat_scroll.saturating_sub(15);
+        }
+        KeyCode::Char('G') | KeyCode::End => {
+            app.chat_auto_scroll = true;
+        }
+        KeyCode::Char('g') | KeyCode::Home => {
+            app.chat_auto_scroll = false;
+            app.chat_scroll = 0;
+        }
+        KeyCode::Char('t') => app.toggle_all_thinking(),
+        KeyCode::Char('o') => app.toggle_all_tools(),
+        KeyCode::Char('i') | KeyCode::Enter => {
+            app.focus = FocusPane::Composer;
+        }
+        _ => {}
+    }
+}
+
+fn handle_inspector_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('1') => {
+            app.inspector_tab = InspectorTab::Diffs;
+            app.inspector_scroll = 0;
+        }
+        KeyCode::Char('2') => {
+            app.inspector_tab = InspectorTab::Files;
+            app.inspector_scroll = 0;
+        }
+        KeyCode::Char('3') => {
+            app.inspector_tab = InspectorTab::Tools;
+            app.inspector_scroll = 0;
+        }
+        KeyCode::Char('4') => {
+            app.inspector_tab = InspectorTab::Terminal;
+            app.ensure_terminal();
+        }
+        KeyCode::Down | KeyCode::Char('j') => match app.inspector_tab {
+            InspectorTab::Files => {
+                if !app.workspace_files.is_empty() {
+                    app.selected_file = (app.selected_file + 1).min(app.workspace_files.len() - 1);
+                    app.inspector_scroll = 0;
+                    app.load_selected_file_preview();
+                }
+            }
+            InspectorTab::Tools => {
+                app.selected_tool = app.selected_tool.saturating_add(1);
+                app.inspector_scroll = 0;
+            }
+            InspectorTab::Diffs => {
+                app.inspector_scroll = app.inspector_scroll.saturating_add(3);
+            }
+            InspectorTab::Terminal => {}
+        },
+        KeyCode::Up | KeyCode::Char('k') => match app.inspector_tab {
+            InspectorTab::Files => {
+                app.selected_file = app.selected_file.saturating_sub(1);
+                app.inspector_scroll = 0;
+                app.load_selected_file_preview();
+            }
+            InspectorTab::Tools => {
+                app.selected_tool = app.selected_tool.saturating_sub(1);
+                app.inspector_scroll = 0;
+            }
+            InspectorTab::Diffs => {
+                app.inspector_scroll = app.inspector_scroll.saturating_sub(3);
+            }
+            InspectorTab::Terminal => {}
+        },
+        KeyCode::Enter if app.inspector_tab == InspectorTab::Files => {
+            if let Some(f) = app.workspace_files.get(app.selected_file).cloned() {
+                app.focus = FocusPane::Composer;
+                for ch in format!("@{f} ").chars() {
+                    app.insert_char(ch);
+                }
+                app.toast(format!("Attached @{f}"));
+            }
+        }
+        KeyCode::Char('b') if app.inspector_tab == InspectorTab::Files => {
+            if let Some(f) = app.workspace_files.get(app.selected_file).cloned() {
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::BatPreview(f)));
+            }
+        }
+        KeyCode::Char('e') if app.inspector_tab == InspectorTab::Files => {
+            if let Some(f) = app.workspace_files.get(app.selected_file).cloned() {
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::Editor(f)));
+            }
+        }
+        KeyCode::Char('n') if app.inspector_tab == InspectorTab::Diffs => {
+            if !app.git.files.is_empty() {
+                app.selected_diff_file = (app.selected_diff_file + 1) % app.git.files.len();
+                app.inspector_scroll = 0;
+            }
+        }
+        KeyCode::Char('p') if app.inspector_tab == InspectorTab::Diffs => {
+            if !app.git.files.is_empty() {
+                app.selected_diff_file = if app.selected_diff_file == 0 {
+                    app.git.files.len() - 1
+                } else {
+                    app.selected_diff_file - 1
+                };
+                app.inspector_scroll = 0;
+            }
+        }
+        KeyCode::Char('d') | KeyCode::Enter if app.inspector_tab == InspectorTab::Diffs => {
+            let f = app
+                .git
+                .files
+                .get(app.selected_diff_file)
+                .map(|d| d.path.clone());
+            app.pending_actions
+                .push(PendingAction::RunExternal(ExternalTool::DeltaDiff(f)));
+        }
+        KeyCode::Char('e') if app.inspector_tab == InspectorTab::Diffs => {
+            if let Some(f) = app.git.files.get(app.selected_diff_file) {
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::Editor(
+                        f.path.clone(),
+                    )));
+            }
+        }
+        KeyCode::Char('s') if app.inspector_tab == InspectorTab::Diffs => {
+            app.toggle_stage_selected_diff();
+        }
+        KeyCode::Char('S') if app.inspector_tab == InspectorTab::Diffs => {
+            app.stage_all_diffs();
+        }
+        KeyCode::Char('c') if app.inspector_tab == InspectorTab::Diffs => {
+            app.open_diff_comment_modal();
+        }
+        KeyCode::Char('C') if app.inspector_tab == InspectorTab::Diffs => {
+            app.open_git_commit_modal();
+        }
+        KeyCode::Char('r') if app.inspector_tab == InspectorTab::Diffs => {
+            app.open_discard_diff_modal();
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            app.focus = FocusPane::Composer;
+        }
+        _ => {}
+    }
+}
+
+fn submit_new_agent_form(app: &mut App, form: app::NewAgentForm) {
+    let model = app.models.get(form.model_idx).cloned();
+    let branch = form.branches.get(form.branch_idx).cloned();
+    let thinking = THINKING_LEVELS
+        .get(form.thinking_idx)
+        .copied()
+        .unwrap_or("off")
+        .to_string();
+    let target_dir = external::expand_tilde(&form.folder);
+    app.modal = ActiveModal::None;
+    app.pending_actions.push(PendingAction::StartNewAgent {
+        backend: form.backend,
+        cwd: target_dir,
+        branch,
+        use_worktree: form.use_worktree,
+        model_id: model
+            .map(|m| m.id)
+            .or_else(|| Some(app.config.default_model.clone())),
+        mode: form.mode,
+        thinking,
+    });
+}
+
+fn handle_modal_key(app: &mut App, key: KeyEvent) {
+    if key.code == KeyCode::Esc {
+        if let ActiveModal::PermissionPrompt { request_id, .. } = &app.modal {
+            app.pending_actions.push(PendingAction::RespondPermission {
+                request_id: request_id.clone(),
+                option_id: None,
+            });
+            app.toast("Denied tool permission");
+        }
+        app.modal = ActiveModal::None;
+        return;
+    }
+
+    match &mut app.modal {
+        ActiveModal::NewAgent(form) => match key.code {
+            KeyCode::Down => form.field = (form.field + 1) % 7,
+            KeyCode::Up => form.field = if form.field == 0 { 6 } else { form.field - 1 },
+            KeyCode::Tab => {
+                let start = external::expand_tilde(&form.folder);
+                app.pending_actions.push(PendingAction::RunExternal(
+                    ExternalTool::BrowseFolderFzf(start),
+                ));
+            }
+            KeyCode::F(2) => {
+                let start = external::expand_tilde(&form.folder);
+                app.pending_actions.push(PendingAction::RunExternal(
+                    ExternalTool::BrowseFolderYazi(start),
+                ));
+            }
+            KeyCode::Char(' ') if form.field == 3 && !form.branches.is_empty() => {
+                form.use_worktree = !form.use_worktree;
+            }
+            KeyCode::Left => match form.field {
+                0 => {
+                    form.backend =
+                        cycle_available_backend(form.backend, &app.available_backends, false);
+                }
+                2 if !form.branches.is_empty() => {
+                    form.branch_idx = if form.branch_idx == 0 {
+                        form.branches.len() - 1
+                    } else {
+                        form.branch_idx - 1
+                    };
+                }
+                3 if !form.branches.is_empty() => {
+                    form.use_worktree = !form.use_worktree;
+                }
+                4 if !app.models.is_empty() => {
+                    form.model_idx = if form.model_idx == 0 {
+                        app.models.len() - 1
+                    } else {
+                        form.model_idx - 1
+                    };
+                }
+                5 => form.mode = form.mode.next().next(),
+                6 => {
+                    form.thinking_idx = if form.thinking_idx == 0 {
+                        THINKING_LEVELS.len() - 1
+                    } else {
+                        form.thinking_idx - 1
+                    };
+                }
+                _ => {}
+            },
+            KeyCode::Right => match form.field {
+                0 => {
+                    form.backend =
+                        cycle_available_backend(form.backend, &app.available_backends, true);
+                }
+                2 if !form.branches.is_empty() => {
+                    form.branch_idx = (form.branch_idx + 1) % form.branches.len();
+                }
+                3 if !form.branches.is_empty() => {
+                    form.use_worktree = !form.use_worktree;
+                }
+                4 if !app.models.is_empty() => {
+                    form.model_idx = (form.model_idx + 1) % app.models.len();
+                }
+                5 => form.mode = form.mode.next(),
+                6 => {
+                    form.thinking_idx = (form.thinking_idx + 1) % THINKING_LEVELS.len();
+                }
+                _ => {}
+            },
+            KeyCode::Backspace if form.field == 1 => {
+                form.folder.pop();
+                let p = external::expand_tilde(&form.folder);
+                if p.is_dir() {
+                    form.branches = external::list_git_branches(&p);
+                    form.branch_idx = 0;
+                }
+            }
+            KeyCode::Char('u')
+                if form.field == 1 && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                form.folder.clear();
+            }
+            KeyCode::Char(c)
+                if form.field == 1 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                form.folder.push(c);
+                let p = external::expand_tilde(&form.folder);
+                if p.is_dir() {
+                    form.branches = external::list_git_branches(&p);
+                    form.branch_idx = 0;
+                }
+            }
+            KeyCode::Enter => {
+                let form_cloned = form.clone();
+                submit_new_agent_form(app, form_cloned);
+            }
+            _ => {}
+        },
+        ActiveModal::ModelPicker { selected } => {
+            let len = app.models.len();
+            if len == 0 {
+                return;
+            }
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1) % len,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *selected = if *selected == 0 {
+                        len - 1
+                    } else {
+                        *selected - 1
+                    };
+                }
+                KeyCode::Enter => {
+                    if let Some(m) = app.models.get(*selected).cloned() {
+                        app.toast(format!("Switching model -> {}", m.display_name()));
+                        app.pending_actions.push(PendingAction::SetModel {
+                            provider: m.provider,
+                            model_id: m.id,
+                        });
+                    }
+                    app.modal = ActiveModal::None;
+                }
+                _ => {}
+            }
+        }
+        ActiveModal::CommandPalette { query, selected } => {
+            let q = query.to_lowercase();
+            let entries: Vec<_> = App::palette_entries()
+                .into_iter()
+                .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+                .collect();
+            let len = entries.len();
+            match key.code {
+                KeyCode::Down => {
+                    if len > 0 {
+                        *selected = (*selected + 1) % len;
+                    }
+                }
+                KeyCode::Up => {
+                    if len > 0 {
+                        *selected = if *selected == 0 {
+                            len - 1
+                        } else {
+                            *selected - 1
+                        };
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    *selected = 0;
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
+                    *selected = 0;
+                }
+                KeyCode::Enter => {
+                    if let Some((id, _, _)) = entries.get(*selected) {
+                        let id = *id;
+                        app.execute_palette_action(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ActiveModal::Customizations { tab, selected } => match key.code {
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                *tab = tab.next();
+                *selected = 0;
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                *tab = tab.prev();
+                *selected = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let len = match tab {
+                    CustomTab::Rules => app.customizations.rules.len(),
+                    CustomTab::Mcp => app.customizations.mcp_servers.len(),
+                    CustomTab::Extensions => app.customizations.extensions.len(),
+                    CustomTab::Settings => 8,
+                };
+                if len > 0 {
+                    *selected = (*selected + 1) % len;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let len = match tab {
+                    CustomTab::Rules => app.customizations.rules.len(),
+                    CustomTab::Mcp => app.customizations.mcp_servers.len(),
+                    CustomTab::Extensions => app.customizations.extensions.len(),
+                    CustomTab::Settings => 8,
+                };
+                if len > 0 {
+                    *selected = if *selected == 0 {
+                        len - 1
+                    } else {
+                        *selected - 1
+                    };
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('e') => {
+                let cur_tab = *tab;
+                let idx = *selected;
+                match cur_tab {
+                    CustomTab::Settings => {
+                        match idx {
+                            0 => {
+                                app.config.theme = app.config.theme.next();
+                                set_theme_preset(app.config.theme);
+                                app.toast(format!("Theme: {}", app.config.theme.label()));
+                            }
+                            1 => {
+                                app.config.show_sidebar = !app.config.show_sidebar;
+                                app.show_sidebar = app.config.show_sidebar;
+                            }
+                            2 => {
+                                app.config.show_inspector = !app.config.show_inspector;
+                                app.show_inspector = app.config.show_inspector;
+                            }
+                            3 => {
+                                app.config.auto_expand_thinking = !app.config.auto_expand_thinking;
+                            }
+                            4 => {
+                                app.config.auto_expand_tools = !app.config.auto_expand_tools;
+                            }
+                            5 => {
+                                app.config.auto_worktree = !app.config.auto_worktree;
+                            }
+                            6 => {
+                                app.config.permission_policy = app.config.permission_policy.next();
+                                app.set_permission_policy(app.config.permission_policy);
+                            }
+                            7 => {
+                                app.config.notify_on_complete = !app.config.notify_on_complete;
+                            }
+                            _ => {}
+                        }
+                        app.config.save();
+                    }
+                    _ => {
+                        let path = match cur_tab {
+                            CustomTab::Rules => app.customizations.rules.get(idx),
+                            CustomTab::Mcp => app.customizations.mcp_servers.get(idx),
+                            CustomTab::Extensions => app.customizations.extensions.get(idx),
+                            CustomTab::Settings => None,
+                        }
+                        .and_then(|it| it.path.clone());
+                        if let Some(p) = path {
+                            app.modal = ActiveModal::None;
+                            app.pending_actions.push(PendingAction::RunExternal(
+                                ExternalTool::Editor(p.display().to_string()),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        ActiveModal::DiffComment {
+            file,
+            diff_line,
+            input,
+        } => match key.code {
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.clear();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.push(c);
+            }
+            KeyCode::Enter => {
+                let f = file.clone();
+                let dl = diff_line.clone();
+                let text = input.clone();
+                app.submit_diff_comment(&f, dl.as_deref(), &text);
+            }
+            _ => {}
+        },
+        ActiveModal::GitCommit { message, .. } => match key.code {
+            KeyCode::Backspace => {
+                message.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                message.clear();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                message.push(c);
+            }
+            KeyCode::Enter => {
+                let msg = message.clone();
+                app.submit_git_commit(&msg);
+            }
+            _ => {}
+        },
+        ActiveModal::ConfirmDiscard { file, is_untracked } => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                let f = file.clone();
+                let u = *is_untracked;
+                app.confirm_discard_diff(&f, u);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                app.modal = ActiveModal::None;
+            }
+            _ => {}
+        },
+        ActiveModal::PermissionPrompt {
+            request_id,
+            allow_option_id,
+            ..
+        } => match key.code {
+            KeyCode::Char('a') | KeyCode::Enter => {
+                let req = request_id.clone();
+                let opt = allow_option_id.clone();
+                app.modal = ActiveModal::None;
+                app.pending_actions.push(PendingAction::RespondPermission {
+                    request_id: req,
+                    option_id: Some(opt),
+                });
+                app.toast("Allowed tool call");
+            }
+            KeyCode::Char('A') => {
+                let req = request_id.clone();
+                let opt = allow_option_id.clone();
+                app.modal = ActiveModal::None;
+                app.set_permission_policy(config::PermissionPolicy::FullAuto);
+                app.pending_actions.push(PendingAction::RespondPermission {
+                    request_id: req,
+                    option_id: Some(opt),
+                });
+            }
+            KeyCode::Char('d') | KeyCode::Char('n') => {
+                let req = request_id.clone();
+                app.modal = ActiveModal::None;
+                app.pending_actions.push(PendingAction::RespondPermission {
+                    request_id: req,
+                    option_id: None,
+                });
+                app.toast("Denied tool permission");
+            }
+            _ => {}
+        },
+        ActiveModal::Help => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
+                app.modal = ActiveModal::None;
+            }
+        }
+        ActiveModal::None => {}
+    }
+}
+
+fn contains(r: Rect, x: u16, y: u16) -> bool {
+    r.width > 0 && r.height > 0 && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
+    let (x, y) = (mouse.column, mouse.row);
+
+    match mouse.kind {
+        MouseEventKind::Moved => {
+            app.hover_pos = Some((x, y));
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.modal != ActiveModal::None {
+                // Interactive mouse clicks inside the New Agent modal!
+                if let ActiveModal::NewAgent(ref mut form) = app.modal {
+                    if contains(app.hits.new_agent_browse_fzf, x, y) {
+                        let start = external::expand_tilde(&form.folder);
+                        app.pending_actions.push(PendingAction::RunExternal(
+                            ExternalTool::BrowseFolderFzf(start),
+                        ));
+                        return;
+                    }
+                    if contains(app.hits.new_agent_browse_yazi, x, y) {
+                        let start = external::expand_tilde(&form.folder);
+                        app.pending_actions.push(PendingAction::RunExternal(
+                            ExternalTool::BrowseFolderYazi(start),
+                        ));
+                        return;
+                    }
+                    if contains(app.hits.new_agent_start_btn, x, y) {
+                        let form_cloned = form.clone();
+                        submit_new_agent_form(app, form_cloned);
+                        return;
+                    }
+                    if let Some(&(_, field_idx)) = app
+                        .hits
+                        .new_agent_field_rows
+                        .iter()
+                        .find(|(ry, _)| *ry == y)
+                    {
+                        form.field = field_idx;
+                        match field_idx {
+                            0 => {
+                                form.backend = cycle_available_backend(
+                                    form.backend,
+                                    &app.available_backends,
+                                    true,
+                                );
+                            }
+                            2 if !form.branches.is_empty() => {
+                                form.branch_idx = (form.branch_idx + 1) % form.branches.len();
+                            }
+                            3 if !form.branches.is_empty() => {
+                                form.use_worktree = !form.use_worktree;
+                            }
+                            4 if !app.models.is_empty() => {
+                                form.model_idx = (form.model_idx + 1) % app.models.len();
+                            }
+                            5 => form.mode = form.mode.next(),
+                            6 => {
+                                form.thinking_idx = (form.thinking_idx + 1) % THINKING_LEVELS.len();
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    if contains(app.hits.modal_rect, x, y) {
+                        return;
+                    }
+                }
+                app.modal = ActiveModal::None;
+                return;
+            }
+
+            // Top bar action buttons
+            if contains(app.hits.perm_badge_btn, x, y) {
+                app.cycle_permission_policy();
+                return;
+            }
+            if contains(app.hits.mouse_toggle_btn, x, y) {
+                app.pending_actions.push(PendingAction::ToggleMouseCapture);
+                return;
+            }
+            if contains(app.hits.customize_btn, x, y) {
+                app.open_customizations();
+                return;
+            }
+            if contains(app.hits.help_btn, x, y) {
+                app.modal = ActiveModal::Help;
+                return;
+            }
+
+            // Check drag-resize on vertical & horizontal pane borders
+            if let Some(lx) = app.hits.left_divider_x {
+                if x.abs_diff(lx) <= 1 && y >= app.hits.sidebar_rect.y {
+                    app.dragging = DragTarget::LeftDivider;
+                    return;
+                }
+            }
+            if let Some(rx) = app.hits.right_divider_x {
+                if x.abs_diff(rx) <= 1 && y >= app.hits.inspector_rect.y {
+                    app.dragging = DragTarget::RightDivider;
+                    return;
+                }
+            }
+            if let Some(cy) = app.hits.center_divider_y {
+                if y == cy
+                    && x >= app.hits.chat_rect.x
+                    && x < app.hits.chat_rect.x + app.hits.chat_rect.width
+                {
+                    app.dragging = DragTarget::CenterDivider;
+                    return;
+                }
+            }
+            if let Some(iy) = app.hits.inspector_divider_y {
+                if y == iy
+                    && x >= app.hits.inspector_rect.x
+                    && x < app.hits.inspector_rect.x + app.hits.inspector_rect.width
+                {
+                    app.dragging = DragTarget::InspectorDivider;
+                    return;
+                }
+            }
+
+            // Composer toolbar pills
+            if contains(app.hits.mode_pill, x, y) {
+                app.agent_mode = app.agent_mode.next();
+                app.toast(format!("Mode: {}", app.agent_mode.label()));
+                return;
+            }
+            if contains(app.hits.model_pill, x, y) {
+                app.open_model_picker();
+                return;
+            }
+            if contains(app.hits.thinking_pill, x, y) {
+                app.cycle_thinking();
+                return;
+            }
+            if contains(app.hits.send_pill, x, y) {
+                if app.is_streaming {
+                    app.pending_actions.push(PendingAction::Abort);
+                    app.toast("Stopping agent…");
+                } else {
+                    app.submit_composer();
+                }
+                return;
+            }
+
+            // Inspector tabs & yazi button
+            if contains(app.hits.tab_diffs, x, y) {
+                app.focus = FocusPane::Inspector;
+                app.inspector_tab = InspectorTab::Diffs;
+                app.inspector_scroll = 0;
+                return;
+            }
+            if contains(app.hits.tab_files, x, y) {
+                app.focus = FocusPane::Inspector;
+                app.inspector_tab = InspectorTab::Files;
+                app.inspector_scroll = 0;
+                return;
+            }
+            if contains(app.hits.tab_tools, x, y) {
+                app.focus = FocusPane::Inspector;
+                app.inspector_tab = InspectorTab::Tools;
+                app.inspector_scroll = 0;
+                return;
+            }
+            if contains(app.hits.tab_terminal, x, y) {
+                app.focus = FocusPane::Inspector;
+                app.inspector_tab = InspectorTab::Terminal;
+                app.ensure_terminal();
+                return;
+            }
+            if contains(app.hits.yazi_btn, x, y) {
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::Yazi));
+                return;
+            }
+
+            // Sidebar remove [×] button or row click
+            if contains(app.hits.sidebar_rect, x, y) {
+                app.focus = FocusPane::Sidebar;
+                if let Some(&(_, gidx)) = app
+                    .hits
+                    .sidebar_remove_btns
+                    .iter()
+                    .find(|(r, _)| contains(*r, x, y))
+                {
+                    app.remove_workspace(gidx);
+                    return;
+                }
+                if let Some((_, row)) = app
+                    .hits
+                    .sidebar_rows
+                    .iter()
+                    .find(|(ry, _)| *ry == y)
+                    .cloned()
+                {
+                    app.activate_sidebar_row(row);
+                }
+                return;
+            }
+
+            // Chat timeline clicks ([Copy] button or toggle thinking/tool cards)
+            if contains(app.hits.chat_rect, x, y) {
+                app.focus = FocusPane::Chat;
+                if let Some(&(_, item_idx)) = app
+                    .hits
+                    .chat_copy_btns
+                    .iter()
+                    .find(|(r, _)| contains(*r, x, y))
+                {
+                    if let Some(ChatItem::Assistant { text, .. }) = app.items.get(item_idx) {
+                        app.pending_actions
+                            .push(PendingAction::CopyText(text.clone()));
+                    }
+                    return;
+                }
+                if let Some(&(_, item_idx, is_thinking)) =
+                    app.hits.chat_toggles.iter().find(|(ry, _, _)| *ry == y)
+                {
+                    if let Some(item) = app.items.get_mut(item_idx) {
+                        match item {
+                            ChatItem::Assistant {
+                                thinking_expanded, ..
+                            } if is_thinking => {
+                                *thinking_expanded = !*thinking_expanded;
+                            }
+                            ChatItem::ToolCall { expanded, .. } if !is_thinking => {
+                                *expanded = !*expanded;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return;
+            }
+
+            if contains(app.hits.composer_rect, x, y) {
+                app.focus = FocusPane::Composer;
+                return;
+            }
+
+            if contains(app.hits.inspector_rect, x, y) {
+                app.focus = FocusPane::Inspector;
+                if let Some(&(_, fidx)) = app.hits.diff_file_rows.iter().find(|(ry, _)| *ry == y) {
+                    app.selected_diff_file = fidx;
+                    app.inspector_scroll = 0;
+                } else if let Some(&(_, fidx)) = app.hits.file_rows.iter().find(|(ry, _)| *ry == y)
+                {
+                    app.selected_file = fidx;
+                    app.inspector_scroll = 0;
+                    app.load_selected_file_preview();
+                } else if let Some(&(_, tidx)) = app.hits.tool_rows.iter().find(|(ry, _)| *ry == y)
+                {
+                    app.selected_tool = tidx;
+                    app.inspector_scroll = 0;
+                }
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => match app.dragging {
+            DragTarget::LeftDivider => {
+                app.sidebar_width = x.clamp(18, (term_w * 55) / 100);
+            }
+            DragTarget::RightDivider => {
+                app.inspector_width = term_w.saturating_sub(x).clamp(24, (term_w * 75) / 100);
+            }
+            DragTarget::CenterDivider => {
+                // Distance from bottom bar (term_h - 1) up to mouse y
+                let desired = term_h.saturating_sub(1).saturating_sub(y);
+                app.composer_height = desired.clamp(5, term_h.saturating_sub(10).max(6));
+            }
+            DragTarget::InspectorDivider => {
+                let top = app.hits.inspector_rect.y + 3;
+                let desired = y.saturating_sub(top);
+                app.inspector_list_height = desired.clamp(3, term_h.saturating_sub(10).max(4));
+            }
+            DragTarget::None => {}
+        },
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.dragging = DragTarget::None;
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            if mouse
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let grow = matches!(mouse.kind, MouseEventKind::ScrollUp);
+            let step: i16 = if grow { 4 } else { -4 };
+            let vstep: i16 = if grow { 2 } else { -2 };
+            if contains(app.hits.inspector_rect, x, y) {
+                let max_w = ((term_w * 75) / 100).max(24) as i16;
+                app.inspector_width = (app.inspector_width as i16 + step).clamp(24, max_w) as u16;
+            } else if contains(app.hits.sidebar_rect, x, y) {
+                let max_w = ((term_w * 55) / 100).max(18) as i16;
+                app.sidebar_width = (app.sidebar_width as i16 + step).clamp(18, max_w) as u16;
+            } else if contains(app.hits.composer_rect, x, y) {
+                let max_h = term_h.saturating_sub(10).max(6) as i16;
+                app.composer_height = (app.composer_height as i16 + vstep).clamp(5, max_h) as u16;
+            } else if contains(app.hits.chat_rect, x, y) {
+                let side_delta: i16 = if grow { -3 } else { 3 };
+                if app.show_inspector {
+                    let max_w = ((term_w * 75) / 100).max(24) as i16;
+                    app.inspector_width =
+                        (app.inspector_width as i16 + side_delta).clamp(24, max_w) as u16;
+                }
+                if app.show_sidebar {
+                    let max_w = ((term_w * 55) / 100).max(18) as i16;
+                    app.sidebar_width =
+                        (app.sidebar_width as i16 + side_delta).clamp(18, max_w) as u16;
+                }
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if contains(app.hits.sidebar_rect, x, y) {
+                app.sidebar_scroll = app.sidebar_scroll.saturating_sub(2);
+            } else if contains(app.hits.inspector_rect, x, y) {
+                app.inspector_scroll = app.inspector_scroll.saturating_sub(3);
+            } else if contains(app.hits.chat_rect, x, y) {
+                app.chat_auto_scroll = false;
+                app.chat_scroll = app.chat_scroll.saturating_sub(4);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if contains(app.hits.sidebar_rect, x, y) {
+                app.sidebar_scroll = app.sidebar_scroll.saturating_add(2);
+            } else if contains(app.hits.inspector_rect, x, y) {
+                app.inspector_scroll = app.inspector_scroll.saturating_add(3);
+            } else if contains(app.hits.chat_rect, x, y) {
+                app.chat_scroll = app.chat_scroll.saturating_add(4);
+                let view_h = app.hits.chat_rect.height.saturating_sub(2) as usize;
+                if app.chat_scroll + view_h >= app.chat_total_lines {
+                    app.chat_auto_scroll = true;
+                }
+            }
+        }
+        _ => {}
+    }
+}
