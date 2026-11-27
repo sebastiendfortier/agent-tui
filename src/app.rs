@@ -199,8 +199,7 @@ impl FolderBrowserState {
             }
         }
 
-        self.entries
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.entries.sort_by_key(|a| a.name.to_lowercase());
 
         self.selected = select_name
             .and_then(|target| self.entries.iter().position(|e| e.name == target))
