@@ -14,8 +14,8 @@ mod ui;
 
 use anyhow::Result;
 use app::{
-    ActiveModal, App, ChatItem, CustomTab, DragTarget, ExternalTool, FocusPane, InspectorTab,
-    PendingAction, THINKING_LEVELS,
+    ActiveModal, App, ChatItem, CustomTab, DragTarget, ExternalTool, FocusPane, FolderBrowserState,
+    InspectorTab, PendingAction, THINKING_LEVELS,
 };
 use backend::{
     cycle_available_backend, detect_installed_backends, resolve_startup_backend, AgentHandle,
@@ -482,12 +482,18 @@ async fn main() -> Result<()> {
                         ExternalTool::BrowseFolderFzf(start) => {
                             match external::pick_folder_fzf(&start, &app.tools) {
                                 Ok(Some(chosen)) => {
-                                    let branches =
-                                        external::list_git_branches(std::path::Path::new(&chosen));
-                                    if let ActiveModal::NewAgent(ref mut form) = app.modal {
-                                        form.folder = chosen;
-                                        form.branches = branches;
-                                        form.branch_idx = 0;
+                                    let chosen_path = std::path::Path::new(&chosen);
+                                    if !external::is_dir_writable(chosen_path) {
+                                        app.toast(format!(
+                                            "⚠ Read-only folder cannot be selected: {chosen}"
+                                        ));
+                                    } else {
+                                        let branches = external::list_git_branches(chosen_path);
+                                        if let ActiveModal::NewAgent(ref mut form) = app.modal {
+                                            form.folder = chosen;
+                                            form.branches = branches;
+                                            form.branch_idx = 0;
+                                        }
                                     }
                                 }
                                 Ok(None) => {}
@@ -497,12 +503,18 @@ async fn main() -> Result<()> {
                         ExternalTool::BrowseFolderYazi(start) => {
                             match external::pick_folder_yazi(&start, &app.tools) {
                                 Ok(Some(chosen)) => {
-                                    let branches =
-                                        external::list_git_branches(std::path::Path::new(&chosen));
-                                    if let ActiveModal::NewAgent(ref mut form) = app.modal {
-                                        form.folder = chosen;
-                                        form.branches = branches;
-                                        form.branch_idx = 0;
+                                    let chosen_path = std::path::Path::new(&chosen);
+                                    if !external::is_dir_writable(chosen_path) {
+                                        app.toast(format!(
+                                            "⚠ Read-only folder cannot be selected: {chosen}"
+                                        ));
+                                    } else {
+                                        let branches = external::list_git_branches(chosen_path);
+                                        if let ActiveModal::NewAgent(ref mut form) = app.modal {
+                                            form.folder = chosen;
+                                            form.branches = branches;
+                                            form.branch_idx = 0;
+                                        }
                                     }
                                 }
                                 Ok(None) => {}
@@ -1043,6 +1055,13 @@ fn submit_new_agent_form(app: &mut App, form: app::NewAgentForm) {
         .unwrap_or("off")
         .to_string();
     let target_dir = external::expand_tilde(&form.folder);
+    if target_dir.exists() && !external::is_dir_writable(&target_dir) {
+        app.toast(format!(
+            "⚠ Cannot start agent in read-only folder: {}",
+            target_dir.display()
+        ));
+        return;
+    }
     app.modal = ActiveModal::None;
     app.pending_actions.push(PendingAction::StartNewAgent {
         backend: form.backend,
@@ -1057,8 +1076,34 @@ fn submit_new_agent_form(app: &mut App, form: app::NewAgentForm) {
     });
 }
 
+fn confirm_folder_browser(app: &mut App) {
+    let mut chosen: Option<(String, app::NewAgentForm)> = None;
+    if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
+        if browser.current_writable {
+            chosen = Some((
+                browser.current_dir.display().to_string(),
+                browser.return_form.clone(),
+            ));
+        } else {
+            browser.warning =
+                Some("⚠ Read-only folder — navigate into a writable subfolder".to_string());
+        }
+    }
+    if let Some((folder, mut form)) = chosen {
+        form.branches = external::list_git_branches(std::path::Path::new(&folder));
+        form.branch_idx = 0;
+        form.folder = folder;
+        app.modal = ActiveModal::NewAgent(form);
+    }
+}
+
 fn handle_modal_key(app: &mut App, key: KeyEvent) {
     if key.code == KeyCode::Esc {
+        if let ActiveModal::FolderBrowser(browser) = &app.modal {
+            let form = browser.return_form.clone();
+            app.modal = ActiveModal::NewAgent(form);
+            return;
+        }
         if let ActiveModal::PermissionPrompt { request_id, .. } = &app.modal {
             app.pending_actions.push(PendingAction::RespondPermission {
                 request_id: request_id.clone(),
@@ -1074,6 +1119,16 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
         ActiveModal::NewAgent(form) => match key.code {
             KeyCode::Down => form.field = (form.field + 1) % 7,
             KeyCode::Up => form.field = if form.field == 0 { 6 } else { form.field - 1 },
+            KeyCode::F(3) => {
+                let start = external::expand_tilde(&form.folder);
+                let form_clone = form.clone();
+                app.modal = ActiveModal::FolderBrowser(FolderBrowserState::open(start, form_clone));
+            }
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let start = external::expand_tilde(&form.folder);
+                let form_clone = form.clone();
+                app.modal = ActiveModal::FolderBrowser(FolderBrowserState::open(start, form_clone));
+            }
             KeyCode::Tab => {
                 let start = external::expand_tilde(&form.folder);
                 app.pending_actions.push(PendingAction::RunExternal(
@@ -1167,6 +1222,59 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Enter => {
                 let form_cloned = form.clone();
                 submit_new_agent_form(app, form_cloned);
+            }
+            _ => {}
+        },
+        ActiveModal::FolderBrowser(browser) => match key.code {
+            KeyCode::Down => {
+                let len = browser.filtered_entries().len();
+                if len > 0 {
+                    browser.selected = (browser.selected + 1).min(len - 1);
+                }
+            }
+            KeyCode::Up => {
+                browser.selected = browser.selected.saturating_sub(1);
+            }
+            KeyCode::Right | KeyCode::Enter => {
+                browser.enter_selected();
+            }
+            KeyCode::Left => {
+                browser.go_up();
+            }
+            KeyCode::Backspace => {
+                if !browser.filter.is_empty() {
+                    browser.filter.pop();
+                    browser.clamp_selection();
+                } else {
+                    browser.go_up();
+                }
+            }
+            KeyCode::Char(' ') => {
+                confirm_folder_browser(app);
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                confirm_folder_browser(app);
+            }
+            KeyCode::Char('~') if browser.filter.is_empty() => {
+                if let Some(home) = dirs::home_dir() {
+                    browser.jump_to(home);
+                }
+            }
+            KeyCode::Char('/') if browser.filter.is_empty() => {
+                browser.jump_to(std::path::PathBuf::from("/"));
+            }
+            KeyCode::Char('.') if browser.filter.is_empty() => {
+                browser.show_hidden = !browser.show_hidden;
+                browser.reload(None);
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                browser.filter.push(c);
+                browser.selected = 0;
+                browser.scroll = 0;
             }
             _ => {}
         },
@@ -1436,8 +1544,56 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if app.modal != ActiveModal::None {
+                if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
+                    if contains(app.hits.folder_browser_cancel_btn, x, y) {
+                        let form = browser.return_form.clone();
+                        app.modal = ActiveModal::NewAgent(form);
+                        return;
+                    }
+                    if contains(app.hits.folder_browser_select_btn, x, y) {
+                        confirm_folder_browser(app);
+                        return;
+                    }
+                    if contains(app.hits.folder_browser_up_btn, x, y) {
+                        browser.go_up();
+                        return;
+                    }
+                    if contains(app.hits.folder_browser_hidden_btn, x, y) {
+                        browser.show_hidden = !browser.show_hidden;
+                        browser.reload(None);
+                        return;
+                    }
+                    if let Some((_, target)) = app
+                        .hits
+                        .folder_browser_jumps
+                        .iter()
+                        .find(|(rect, _)| contains(*rect, x, y))
+                        .cloned()
+                    {
+                        browser.jump_to(target);
+                        return;
+                    }
+                    if let Some(&(_, idx)) =
+                        app.hits.folder_browser_rows.iter().find(|(ry, _)| *ry == y)
+                    {
+                        if browser.selected == idx {
+                            browser.enter_selected();
+                        } else {
+                            browser.selected = idx;
+                        }
+                        return;
+                    }
+                    return;
+                }
                 // Interactive mouse clicks inside the New Agent modal!
                 if let ActiveModal::NewAgent(ref mut form) = app.modal {
+                    if contains(app.hits.new_agent_browse_builtin, x, y) {
+                        let start = external::expand_tilde(&form.folder);
+                        let form_clone = form.clone();
+                        app.modal =
+                            ActiveModal::FolderBrowser(FolderBrowserState::open(start, form_clone));
+                        return;
+                    }
                     if contains(app.hits.new_agent_browse_fzf, x, y) {
                         let start = external::expand_tilde(&form.folder);
                         app.pending_actions.push(PendingAction::RunExternal(
@@ -1737,6 +1893,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
             }
         }
         MouseEventKind::ScrollUp => {
+            if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
+                browser.selected = browser.selected.saturating_sub(2);
+                return;
+            }
             if contains(app.hits.sidebar_rect, x, y) {
                 app.sidebar_scroll = app.sidebar_scroll.saturating_sub(2);
             } else if contains(app.hits.inspector_rect, x, y) {
@@ -1747,6 +1907,13 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
             }
         }
         MouseEventKind::ScrollDown => {
+            if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
+                let len = browser.filtered_entries().len();
+                if len > 0 {
+                    browser.selected = (browser.selected + 2).min(len - 1);
+                }
+                return;
+            }
             if contains(app.hits.sidebar_rect, x, y) {
                 app.sidebar_scroll = app.sidebar_scroll.saturating_add(2);
             } else if contains(app.hits.inspector_rect, x, y) {

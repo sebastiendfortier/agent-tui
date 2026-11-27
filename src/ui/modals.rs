@@ -28,7 +28,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
             let block = Block::default()
                 .title(Span::styled(
-                    " + New Agent (Tab: fzf · F2: yazi · ↑/↓ field · ←/→ cycle · ↵ start) ",
+                    " + New Agent (F3: Browse · Tab: fzf · F2: yazi · ↑/↓ field · ↵ start) ",
                     Style::default()
                         .fg(Theme::accent())
                         .add_modifier(Modifier::BOLD),
@@ -127,14 +127,25 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 if i == 1 {
                     // Clickable Browse buttons directly below Folder
                     let btn_y = inner.y + lines.len() as u16;
-                    let b1 = " [Tab: Search fzf] ";
-                    let b2 = " [F2: Browse yazi] ";
-                    let x1 = inner.x + 14;
+                    let b0 = " [F3: Browse] ";
+                    let b1 = " [Tab: fzf] ";
+                    let b2 = " [F2: yazi (q=select)] ";
+                    let x0 = inner.x + 14;
+                    app.hits.new_agent_browse_builtin = Rect::new(x0, btn_y, b0.len() as u16, 1);
+                    let x1 = x0 + b0.len() as u16 + 1;
                     app.hits.new_agent_browse_fzf = Rect::new(x1, btn_y, b1.len() as u16, 1);
                     let x2 = x1 + b1.len() as u16 + 1;
                     app.hits.new_agent_browse_yazi = Rect::new(x2, btn_y, b2.len() as u16, 1);
                     lines.push(Line::from(vec![
                         Span::raw("              "),
+                        Span::styled(
+                            b0,
+                            Style::default()
+                                .fg(Theme::bg())
+                                .bg(Theme::accent_cyan())
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" "),
                         Span::styled(
                             b1,
                             Style::default()
@@ -142,12 +153,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                                 .bg(Theme::pill_bg()),
                         ),
                         Span::raw(" "),
-                        Span::styled(
-                            b2,
-                            Style::default()
-                                .fg(Theme::accent_cyan())
-                                .bg(Theme::pill_bg()),
-                        ),
+                        Span::styled(b2, Style::default().fg(Theme::muted()).bg(Theme::pill_bg())),
                     ]));
                 } else {
                     lines.push(Line::from(""));
@@ -170,6 +176,362 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             ]));
 
             frame.render_widget(Paragraph::new(lines), inner);
+        }
+        ActiveModal::FolderBrowser(ref browser) => {
+            let popup = centered_rect(area, 86, 26);
+            app.hits.modal_rect = popup;
+            frame.render_widget(Clear, popup);
+
+            let block = Block::default()
+                .title(Span::styled(
+                    " Browse Folder (↑/↓ move · →/↵ open · ←/⌫ up · Space/Ctrl+S select · Esc back) ",
+                    Style::default()
+                        .fg(Theme::accent())
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Theme::border_active()))
+                .style(Style::default().bg(Theme::card_bg()));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1), // 0: Quick-jump pills + Up + Hidden toggle
+                    Constraint::Length(1), // 1: Current path + writable/read-only badge
+                    Constraint::Length(1), // 2: Filter bar
+                    Constraint::Length(1), // 3: Divider
+                    Constraint::Min(4),    // 4: Scrollable directory list
+                    Constraint::Length(1), // 5: Divider
+                    Constraint::Length(1), // 6: Action buttons (Select / Read-only warning / Cancel)
+                ])
+                .split(inner);
+
+            // Row 0: Quick-jump pills (~ Home, ~/ss, / Root, pinned) + [↑ Up] + [. Hidden]
+            let mut jump_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+            let mut jx = chunks[0].x + 1;
+            let jy = chunks[0].y;
+
+            let up_lbl = " ↑ Up ";
+            app.hits.folder_browser_up_btn = Rect::new(jx, jy, up_lbl.chars().count() as u16, 1);
+            jump_spans.push(Span::styled(
+                up_lbl,
+                Style::default()
+                    .fg(Theme::text())
+                    .bg(Theme::pill_bg())
+                    .add_modifier(Modifier::BOLD),
+            ));
+            jx += up_lbl.chars().count() as u16 + 1;
+            jump_spans.push(Span::raw(" "));
+
+            let mut jump_targets: Vec<(String, std::path::PathBuf)> = Vec::new();
+            if let Some(home) = dirs::home_dir() {
+                if crate::external::is_dir_accessible(&home) {
+                    jump_targets.push((" ~ Home ".to_string(), home.clone()));
+                }
+                let ss = home.join("ss");
+                if crate::external::is_dir_accessible(&ss) {
+                    jump_targets.push((" ~/ss ".to_string(), ss));
+                }
+            }
+            jump_targets.push((" / Root ".to_string(), std::path::PathBuf::from("/")));
+            for pw in app.config.pinned_workspaces.iter().take(2) {
+                if crate::external::is_dir_accessible(pw)
+                    && !jump_targets.iter().any(|(_, p)| p == pw)
+                {
+                    let label = pw
+                        .file_name()
+                        .map(|n| format!(" ★ {} ", truncate_chars(&n.to_string_lossy(), 12)))
+                        .unwrap_or_else(|| " ★ ".to_string());
+                    jump_targets.push((label, pw.clone()));
+                }
+            }
+
+            let hidden_lbl = if browser.show_hidden {
+                " . Hidden:ON "
+            } else {
+                " . Hidden:OFF "
+            };
+            let hidden_w = hidden_lbl.chars().count() as u16;
+
+            for (lbl, path) in jump_targets {
+                let w = lbl.chars().count() as u16;
+                if jx + w + hidden_w + 2 > chunks[0].x + chunks[0].width {
+                    break;
+                }
+                let active = browser.current_dir == path;
+                app.hits
+                    .folder_browser_jumps
+                    .push((Rect::new(jx, jy, w, 1), path));
+                jump_spans.push(Span::styled(
+                    lbl,
+                    if active {
+                        Style::default()
+                            .fg(Theme::bg())
+                            .bg(Theme::accent())
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(Theme::accent_cyan())
+                            .bg(Theme::pill_bg())
+                    },
+                ));
+                jump_spans.push(Span::raw(" "));
+                jx += w + 1;
+            }
+
+            let hx = (chunks[0].x + chunks[0].width).saturating_sub(hidden_w + 1);
+            if hx > jx {
+                jump_spans.push(Span::raw(" ".repeat((hx - jx) as usize)));
+                app.hits.folder_browser_hidden_btn = Rect::new(hx, jy, hidden_w, 1);
+                jump_spans.push(Span::styled(
+                    hidden_lbl,
+                    Style::default()
+                        .fg(if browser.show_hidden {
+                            Theme::amber()
+                        } else {
+                            Theme::muted()
+                        })
+                        .bg(Theme::pill_bg()),
+                ));
+            }
+            frame.render_widget(Paragraph::new(Line::from(jump_spans)), chunks[0]);
+
+            // Row 1: Current path + writable / read-only badge
+            let status_badge = if browser.current_writable {
+                Span::styled(
+                    " ✓ writable ",
+                    Style::default()
+                        .fg(Theme::bg())
+                        .bg(Theme::green())
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    " ⚠ read-only ",
+                    Style::default()
+                        .fg(Theme::bg())
+                        .bg(Theme::amber())
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+            let path_max = chunks[1].width.saturating_sub(18) as usize;
+            let path_str = browser.current_dir.display().to_string();
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" Path: ", Style::default().fg(Theme::muted())),
+                    Span::styled(
+                        truncate_chars(&path_str, path_max),
+                        Style::default()
+                            .fg(Theme::text())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    status_badge,
+                ])),
+                chunks[1],
+            );
+
+            // Row 2: Live filter bar
+            let filter_line = if browser.filter.is_empty() {
+                Line::from(vec![
+                    Span::styled(" Filter: ", Style::default().fg(Theme::muted())),
+                    Span::styled(
+                        "type to filter folders in this directory…",
+                        Style::default().fg(Theme::dim()),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(" Filter: ", Style::default().fg(Theme::accent_cyan())),
+                    Span::styled(
+                        browser.filter.clone(),
+                        Style::default()
+                            .fg(Theme::text())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("▏", Style::default().fg(Theme::accent())),
+                ])
+            };
+            frame.render_widget(Paragraph::new(filter_line), chunks[2]);
+
+            // Row 3: Divider
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(chunks[3].width as usize),
+                    Style::default().fg(Theme::border()),
+                ))),
+                chunks[3],
+            );
+
+            // Row 4: Accessible subfolder list
+            let filtered = browser.filtered_entries();
+            let list_h = chunks[4].height as usize;
+            let start = if browser.selected >= browser.scroll + list_h {
+                browser.selected + 1 - list_h
+            } else if browser.selected < browser.scroll {
+                browser.selected
+            } else {
+                browser.scroll
+            };
+
+            let mut list_lines: Vec<Line<'static>> = Vec::new();
+            if filtered.is_empty() {
+                list_lines.push(Line::from(""));
+                list_lines.push(Line::from(Span::styled(
+                    if browser.filter.is_empty() {
+                        "   (no accessible subfolders here — press Space/Ctrl+S to select this folder or ← to go up)"
+                    } else {
+                        "   (no folders match filter — press Backspace to clear)"
+                    },
+                    Style::default().fg(Theme::muted()),
+                )));
+            } else {
+                for (row_offset, (idx, entry)) in filtered
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(list_h)
+                    .enumerate()
+                {
+                    let is_sel = idx == browser.selected;
+                    let bg = if is_sel {
+                        Theme::selection_bg()
+                    } else {
+                        Theme::card_bg()
+                    };
+                    app.hits
+                        .folder_browser_rows
+                        .push((chunks[4].y + row_offset as u16, idx));
+
+                    let (icon, icon_color) = if !entry.writable {
+                        ("🔒 ", Theme::amber())
+                    } else if entry.is_symlink {
+                        ("↗ ", Theme::accent_cyan())
+                    } else {
+                        ("📁 ", Theme::accent())
+                    };
+
+                    let mut spans = vec![
+                        Span::styled(
+                            if is_sel { " ▸ " } else { "   " },
+                            Style::default().fg(Theme::accent()).bg(bg),
+                        ),
+                        Span::styled(icon, Style::default().fg(icon_color).bg(bg)),
+                        Span::styled(
+                            entry.name.clone(),
+                            Style::default()
+                                .fg(if !entry.writable {
+                                    Theme::muted()
+                                } else if is_sel {
+                                    Theme::text()
+                                } else {
+                                    Theme::text_soft()
+                                })
+                                .bg(bg)
+                                .add_modifier(if is_sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                    ];
+
+                    if entry.is_git_repo {
+                        spans.push(Span::styled(
+                            " [git]",
+                            Style::default().fg(Theme::green()).bg(bg),
+                        ));
+                    }
+                    if !entry.writable {
+                        spans.push(Span::styled(
+                            " [read-only]",
+                            Style::default().fg(Theme::amber()).bg(bg),
+                        ));
+                    }
+                    if let Some(ref target) = entry.symlink_target {
+                        let used = 8
+                            + entry.name.chars().count()
+                            + if entry.is_git_repo { 6 } else { 0 }
+                            + if !entry.writable { 12 } else { 0 };
+                        let rem = (chunks[4].width as usize).saturating_sub(used + 5);
+                        if rem > 4 {
+                            spans.push(Span::styled(
+                                format!(" → {}", truncate_chars(target, rem)),
+                                Style::default().fg(Theme::dim()).bg(bg),
+                            ));
+                        }
+                    }
+
+                    list_lines.push(Line::from(spans));
+                }
+            }
+            frame.render_widget(Paragraph::new(list_lines), chunks[4]);
+
+            // Row 5: Divider
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(chunks[5].width as usize),
+                    Style::default().fg(Theme::border()),
+                ))),
+                chunks[5],
+            );
+
+            // Row 6: Action bar (Select / Read-only warning + Cancel)
+            let act_y = chunks[6].y;
+            let mut act_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+            let mut ax = chunks[6].x + 1;
+
+            if browser.current_writable {
+                let sel_lbl = " ✓ Select This Folder (Space / Ctrl+S) ";
+                let w = sel_lbl.chars().count() as u16;
+                app.hits.folder_browser_select_btn = Rect::new(ax, act_y, w, 1);
+                act_spans.push(Span::styled(
+                    sel_lbl,
+                    Style::default()
+                        .fg(Theme::bg())
+                        .bg(Theme::green())
+                        .add_modifier(Modifier::BOLD),
+                ));
+                ax += w + 2;
+                act_spans.push(Span::raw("  "));
+            } else {
+                let warn_lbl = browser
+                    .warning
+                    .as_deref()
+                    .unwrap_or(" ⚠ Read-only folder — navigate into a writable subfolder ");
+                let w = warn_lbl.chars().count() as u16;
+                act_spans.push(Span::styled(
+                    warn_lbl.to_string(),
+                    Style::default()
+                        .fg(Theme::amber())
+                        .add_modifier(Modifier::BOLD),
+                ));
+                ax += w + 2;
+                act_spans.push(Span::raw("  "));
+            }
+
+            let cancel_lbl = " Esc Back ";
+            let cw = cancel_lbl.chars().count() as u16;
+            app.hits.folder_browser_cancel_btn = Rect::new(ax, act_y, cw, 1);
+            act_spans.push(Span::styled(
+                cancel_lbl,
+                Style::default().fg(Theme::muted()).bg(Theme::pill_bg()),
+            ));
+
+            if let Some(ref wmsg) = browser.warning {
+                if browser.current_writable {
+                    act_spans.push(Span::raw("  "));
+                    act_spans.push(Span::styled(
+                        wmsg.clone(),
+                        Style::default().fg(Theme::amber()),
+                    ));
+                }
+            }
+
+            frame.render_widget(Paragraph::new(Line::from(act_spans)), chunks[6]);
         }
         ActiveModal::ModelPicker { selected } => {
             let popup = centered_rect(area, 64, (app.models.len() as u16 + 5).clamp(8, 20));

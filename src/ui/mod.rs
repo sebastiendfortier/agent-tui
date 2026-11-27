@@ -530,4 +530,88 @@ mod tests {
         let narrow = render_to_string(&mut app, 60, 18);
         assert!(narrow.contains("Conversation"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_browser_hides_unreadable_marks_readonly_and_follows_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("agent-tui-fb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("writable_proj")).unwrap();
+        std::fs::create_dir_all(root.join("readonly_dir/nested_ok")).unwrap();
+        std::fs::create_dir_all(root.join("secret_no_access")).unwrap();
+        std::fs::create_dir_all(root.join("target_sitestore")).unwrap();
+        symlink(root.join("target_sitestore"), root.join("ss_link")).unwrap();
+
+        std::fs::set_permissions(
+            root.join("readonly_dir"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            root.join("secret_no_access"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+
+        let mut app = make_app();
+        app.open_new_agent_modal();
+        let form = match app.modal.clone() {
+            ActiveModal::NewAgent(f) => f,
+            _ => unreachable!(),
+        };
+
+        let mut browser = crate::app::FolderBrowserState::open(root.clone(), form);
+        assert!(browser.current_writable);
+
+        let names: Vec<&str> = browser.entries.iter().map(|e| e.name.as_str()).collect();
+        // Unreadable dir must be hidden!
+        assert!(!names.contains(&"secret_no_access"));
+        // Writable, symlink, and readable-but-readonly dirs are visible
+        assert!(names.contains(&"writable_proj"));
+        assert!(names.contains(&"readonly_dir"));
+        assert!(names.contains(&"ss_link"));
+
+        let link_entry = browser
+            .entries
+            .iter()
+            .find(|e| e.name == "ss_link")
+            .unwrap();
+        assert!(link_entry.is_symlink);
+        assert!(link_entry.writable);
+        assert!(link_entry.symlink_target.is_some());
+
+        let ro_entry = browser
+            .entries
+            .iter()
+            .find(|e| e.name == "readonly_dir")
+            .unwrap();
+        assert!(!ro_entry.writable);
+
+        // Render writable modal -> shows Select This Folder
+        app.modal = ActiveModal::FolderBrowser(browser.clone());
+        let writable_screen = render_to_string(&mut app, 120, 34);
+        assert!(writable_screen.contains("Select This Folder"));
+        assert!(writable_screen.contains("ss_link"));
+
+        // Enter read-only dir -> current_writable becomes false, modal shows read-only warning
+        browser.jump_to(root.join("readonly_dir"));
+        assert!(!browser.current_writable);
+        app.modal = ActiveModal::FolderBrowser(browser.clone());
+        let ro_screen = render_to_string(&mut app, 120, 34);
+        assert!(ro_screen.contains("Read-only folder"));
+        assert!(!ro_screen.contains("Select This Folder"));
+
+        // Restore perms and clean up
+        let _ = std::fs::set_permissions(
+            root.join("readonly_dir"),
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let _ = std::fs::set_permissions(
+            root.join("secret_no_access"),
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

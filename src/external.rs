@@ -242,6 +242,51 @@ pub fn send_terminal_notification(message: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check POSIX access permissions (`R_OK`, `W_OK`, `X_OK`) directly via kernel `access(2)`.
+/// Respects Unix bits, supplementary groups, POSIX ACLs, read-only mounts, and follows symlinks.
+#[cfg(unix)]
+pub fn path_has_access(path: &Path, read: bool, write: bool, exec: bool) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn access(pathname: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut mode: std::ffi::c_int = 0;
+    if read {
+        mode |= 4; // R_OK
+    }
+    if write {
+        mode |= 2; // W_OK
+    }
+    if exec {
+        mode |= 1; // X_OK
+    }
+    unsafe { access(cpath.as_ptr(), mode) == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn path_has_access(path: &Path, _read: bool, write: bool, _exec: bool) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) => !write || !m.permissions().readonly(),
+        Err(_) => false,
+    }
+}
+
+/// True if `path` exists, is a directory (following symlinks), and the user can read + traverse it.
+pub fn is_dir_accessible(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+        && path_has_access(path, true, false, true)
+}
+
+/// True if `path` exists, is a directory (following symlinks), and the user can read + write + traverse it.
+pub fn is_dir_writable(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+        && path_has_access(path, true, true, true)
+}
+
 /// Expand leading `~` to user home dir.
 pub fn expand_tilde(raw: &str) -> std::path::PathBuf {
     let trimmed = raw.trim();
@@ -290,71 +335,83 @@ pub fn pick_folder_yazi(start_dir: &Path, tools: &AvailableTools) -> Result<Opti
     Ok(chosen)
 }
 
-/// Interactive fuzzy folder picker using `fd --type d | fzf`, anchored at `start_dir` (and `~/ss` if present).
+/// Interactive fuzzy folder picker using `fd --follow` (or `find -L`) across `$HOME` (including
+/// symlinks to sitestores/ords), `start_dir`, and `zoxide` frecent directories if available.
 pub fn pick_folder_fzf(start_dir: &Path, tools: &AvailableTools) -> Result<Option<String>> {
     if !tools.fzf {
         anyhow::bail!("`fzf` not found on PATH (load shell-tools SSM)");
     }
 
-    let search_root = if start_dir.is_dir() {
-        // If inside ~/ss/<project>, search ~/ss so sibling projects are one keystroke away!
-        let home_ss = dirs::home_dir().map(|h| h.join("ss"));
-        if let Some(ref ss) = home_ss {
-            if ss.is_dir() && (start_dir == ss || start_dir.starts_with(ss)) {
-                ss.clone()
-            } else {
-                start_dir.to_path_buf()
-            }
-        } else {
-            start_dir.to_path_buf()
-        }
-    } else if let Some(p) = start_dir.parent().filter(|p| p.is_dir()) {
-        p.to_path_buf()
+    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let home_q = home.display().to_string().replace('\'', "'\\''");
+    let start_q = if start_dir.is_dir() {
+        Some(start_dir.display().to_string().replace('\'', "'\\''"))
     } else {
-        dirs::home_dir()
-            .map(|h| {
-                let ss = h.join("ss");
-                if ss.is_dir() {
-                    ss
-                } else {
-                    h
-                }
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
+        None
     };
 
-    let list_cmd = if tools.fd {
-        "fd --type d --max-depth 2 --exclude .git --exclude target --exclude node_modules --exclude .pixi"
+    let scan_home = if tools.fd {
+        format!(
+            "fd --type d --follow --no-ignore --max-depth 4 \
+             --exclude .git --exclude target --exclude node_modules \
+             --exclude .pixi --exclude .cache --exclude .cargo \
+             --exclude .local --exclude .mozilla --exclude .vscode-server \
+             . '{home_q}' 2>/dev/null"
+        )
     } else {
-        "find . -maxdepth 2 -type d -not -path '*/.*'"
+        format!(
+            "find -L '{home_q}' -maxdepth 4 -type d \
+             -not -path '*/.*' -not -path '*/target/*' -not -path '*/node_modules/*' 2>/dev/null"
+        )
     };
+
+    let scan_start = match &start_q {
+        Some(sq) if sq != &home_q => {
+            if tools.fd {
+                format!(
+                    "printf '%s\\n' '{sq}'; \
+                     fd --type d --follow --no-ignore --max-depth 3 \
+                     --exclude .git --exclude target --exclude node_modules --exclude .pixi \
+                     . '{sq}' 2>/dev/null;"
+                )
+            } else {
+                format!(
+                    "printf '%s\\n' '{sq}'; \
+                     find -L '{sq}' -maxdepth 3 -type d -not -path '*/.*' 2>/dev/null;"
+                )
+            }
+        }
+        _ => String::new(),
+    };
+
     let script = format!(
-        "(echo '.'; {list_cmd}) | fzf --height=100% --border=rounded --prompt='Folder ({}) > '",
-        search_root.display()
+        "( \
+           if command -v zoxide >/dev/null 2>&1; then zoxide query -l 2>/dev/null; fi; \
+           {scan_start} \
+           printf '%s\\n' '{home_q}'; \
+           {scan_home} \
+         ) | sed 's:/*$::' | awk 'NF && !seen[$0]++' \
+           | fzf --height=100% --border=rounded \
+                 --prompt='Folder > ' \
+                 --header='Enter: select folder · Esc: cancel (searching ~, symlinks & recent)'"
     );
+
     let out = Command::new("bash")
         .arg("-c")
         .arg(&script)
-        .current_dir(&search_root)
+        .current_dir(&home)
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
         .stdout(Stdio::piped())
         .output()?;
 
     if out.status.success() {
-        let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !rel.is_empty() {
-            let full = if rel == "." {
-                search_root
-            } else {
-                search_root.join(&rel)
-            };
-            return Ok(Some(
-                std::fs::canonicalize(&full)
-                    .unwrap_or(full)
-                    .display()
-                    .to_string(),
-            ));
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !chosen.is_empty() {
+            let full = std::path::PathBuf::from(&chosen);
+            if full.is_dir() {
+                return Ok(Some(chosen));
+            }
         }
     }
     Ok(None)

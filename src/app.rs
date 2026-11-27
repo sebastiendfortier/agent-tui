@@ -112,9 +112,177 @@ pub struct NewAgentForm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub writable: bool,
+    pub is_git_repo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderBrowserState {
+    pub current_dir: PathBuf,
+    pub current_writable: bool,
+    pub entries: Vec<FolderEntry>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub filter: String,
+    pub show_hidden: bool,
+    pub warning: Option<String>,
+    pub return_form: NewAgentForm,
+}
+
+impl FolderBrowserState {
+    pub fn open(start_dir: PathBuf, return_form: NewAgentForm) -> Self {
+        let mut dir = start_dir;
+        while !crate::external::is_dir_accessible(&dir) {
+            if let Some(p) = dir.parent() {
+                dir = p.to_path_buf();
+            } else {
+                dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                break;
+            }
+        }
+        let mut st = Self {
+            current_dir: dir,
+            current_writable: false,
+            entries: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            filter: String::new(),
+            show_hidden: false,
+            warning: None,
+            return_form,
+        };
+        st.reload(None);
+        st
+    }
+
+    pub fn reload(&mut self, select_name: Option<&str>) {
+        self.current_writable = crate::external::is_dir_writable(&self.current_dir);
+        self.warning = None;
+        self.entries.clear();
+
+        if let Ok(rd) = std::fs::read_dir(&self.current_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if !self.show_hidden && name.starts_with('.') {
+                    continue;
+                }
+                let path = ent.path();
+                let is_symlink = std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                // Follow symlinks: only show accessible directories (hides unreadable dirs & broken links)
+                if !crate::external::is_dir_accessible(&path) {
+                    continue;
+                }
+                let symlink_target = if is_symlink {
+                    std::fs::read_link(&path)
+                        .ok()
+                        .map(|t| t.display().to_string())
+                } else {
+                    None
+                };
+                let writable = crate::external::is_dir_writable(&path);
+                let is_git_repo = path.join(".git").exists();
+                self.entries.push(FolderEntry {
+                    name,
+                    path,
+                    is_symlink,
+                    symlink_target,
+                    writable,
+                    is_git_repo,
+                });
+            }
+        }
+
+        self.entries
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        self.selected = select_name
+            .and_then(|target| self.entries.iter().position(|e| e.name == target))
+            .unwrap_or(0);
+        self.scroll = 0;
+    }
+
+    pub fn filtered_entries(&self) -> Vec<&FolderEntry> {
+        if self.filter.is_empty() {
+            return self.entries.iter().collect();
+        }
+        let q = self.filter.to_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.name.to_lowercase().contains(&q)
+                    || e.symlink_target
+                        .as_deref()
+                        .map(|t| t.to_lowercase().contains(&q))
+                        .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.filtered_entries().len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+
+    pub fn jump_to(&mut self, dir: PathBuf) {
+        if crate::external::is_dir_accessible(&dir) {
+            self.current_dir = dir;
+            self.filter.clear();
+            self.reload(None);
+        } else {
+            self.warning = Some(format!("Cannot access {}", dir.display()));
+        }
+    }
+
+    pub fn go_up(&mut self) {
+        let prev_name = self
+            .current_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
+        if let Some(parent) = self.current_dir.parent().map(|p| p.to_path_buf()) {
+            if crate::external::is_dir_accessible(&parent) {
+                self.current_dir = parent;
+                self.filter.clear();
+                self.reload(prev_name.as_deref());
+            } else {
+                self.warning = Some(format!("Parent {} is not accessible", parent.display()));
+            }
+        }
+    }
+
+    pub fn enter_selected(&mut self) {
+        let target = self
+            .filtered_entries()
+            .get(self.selected)
+            .map(|e| e.path.clone());
+        if let Some(path) = target {
+            if crate::external::is_dir_accessible(&path) {
+                self.current_dir = path;
+                self.filter.clear();
+                self.reload(None);
+            } else {
+                self.warning = Some("Directory is not accessible".to_string());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
     NewAgent(NewAgentForm),
+    FolderBrowser(FolderBrowserState),
     ModelPicker {
         selected: usize,
     },
@@ -249,10 +417,17 @@ pub struct HitRegions {
     pub file_rows: Vec<(u16, usize)>,
     pub tool_rows: Vec<(u16, usize)>,
     pub modal_rect: Rect,
+    pub new_agent_browse_builtin: Rect,
     pub new_agent_browse_fzf: Rect,
     pub new_agent_browse_yazi: Rect,
     pub new_agent_start_btn: Rect,
     pub new_agent_field_rows: Vec<(u16, usize)>,
+    pub folder_browser_rows: Vec<(u16, usize)>,
+    pub folder_browser_jumps: Vec<(Rect, PathBuf)>,
+    pub folder_browser_up_btn: Rect,
+    pub folder_browser_hidden_btn: Rect,
+    pub folder_browser_select_btn: Rect,
+    pub folder_browser_cancel_btn: Rect,
 }
 
 #[derive(Debug, Clone)]
