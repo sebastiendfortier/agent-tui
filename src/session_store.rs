@@ -54,6 +54,8 @@ pub struct SavedSession {
     /// Native CLI session/thread ID for seamless `--resume` / `--session` / `exec resume`.
     pub backend_session_id: Option<String>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub archived: bool,
     pub items: Vec<SavedChatItem>,
 }
 
@@ -69,6 +71,7 @@ impl Default for SavedSession {
             title: String::new(),
             backend_session_id: None,
             updated_at: Utc::now(),
+            archived: false,
             items: Vec::new(),
         }
     }
@@ -82,6 +85,11 @@ pub fn unified_sessions_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("agent-tui-test-sessions-{}", std::process::id()))
+    }
+    #[cfg(not(test))]
     dirs::config_dir()
         .unwrap_or_else(|| {
             dirs::home_dir()
@@ -194,6 +202,26 @@ pub fn scan_unified_sessions() -> Vec<(PathBuf, SavedSession)> {
     scan_unified_sessions_in(&unified_sessions_dir())
 }
 
+/// Mark a unified session file on disk as archived so it disappears from the sidebar.
+pub fn archive_session_file(path: &Path) -> Result<()> {
+    let mut sess = load_session_file(path)?;
+    sess.archived = true;
+    if let Some(parent) = path.parent() {
+        save_session_to(parent, &sess)?;
+    }
+    Ok(())
+}
+
+/// Update the saved title of a unified session file on disk.
+pub fn rename_session_file(path: &Path, new_title: &str) -> Result<()> {
+    let mut sess = load_session_file(path)?;
+    sess.title = new_title.trim().to_string();
+    if let Some(parent) = path.parent() {
+        save_session_to(parent, &sess)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +256,7 @@ mod tests {
                 title: format!("Task for {}", backend.badge()),
                 backend_session_id: Some(format!("native-sid-{i}")),
                 updated_at: Utc::now() + chrono::Duration::seconds(i as i64),
+                archived: false,
                 items: vec![
                     SavedChatItem::User {
                         text: format!("Hello {}", backend.badge()),

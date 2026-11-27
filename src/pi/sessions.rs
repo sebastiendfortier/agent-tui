@@ -71,17 +71,44 @@ pub fn shorten_path(path: &Path) -> String {
 }
 
 /// Scan sessions ONLY for explicitly pinned/opened workspaces (Antigravity-style clean sidebar).
-/// Starts empty if `pinned` is empty — adding a workspace via `+ New Agent` adds it here.
-pub fn scan_workspace_groups(pinned: &[PathBuf]) -> Vec<WorkspaceGroup> {
+/// Starts empty if `pinned` is empty — adding a workspace via `+ New Conversation` adds it here.
+/// Non-existent directories are skipped, archived sessions are hidden, and custom titles are applied.
+pub fn scan_workspace_groups(
+    pinned: &[PathBuf],
+    archived: &[String],
+    custom_titles: &BTreeMap<String, String>,
+) -> Vec<WorkspaceGroup> {
     if pinned.is_empty() {
         return Vec::new();
     }
 
     let root = sessions_root_dir();
-    let canonical_pinned: Vec<PathBuf> = pinned
-        .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .collect();
+    let mut canonical_pinned: Vec<PathBuf> = Vec::new();
+    for p in pinned {
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if !canon.is_dir() {
+            continue;
+        }
+        if !canonical_pinned.contains(&canon) {
+            canonical_pinned.push(canon);
+        }
+    }
+    if canonical_pinned.is_empty() {
+        return Vec::new();
+    }
+
+    let is_archived = |id: &str, path: &Path| {
+        let pstr = path.display().to_string();
+        archived.iter().any(|a| a == id || a == &pstr)
+    };
+    let resolve_title = |id: &str, path: &Path, fallback: String| {
+        let pstr = path.display().to_string();
+        custom_titles
+            .get(id)
+            .or_else(|| custom_titles.get(&pstr))
+            .cloned()
+            .unwrap_or(fallback)
+    };
 
     let mut by_cwd: BTreeMap<PathBuf, Vec<SessionSummary>> = BTreeMap::new();
     for p in &canonical_pinned {
@@ -100,7 +127,12 @@ pub fn scan_workspace_groups(pinned: &[PathBuf]) -> Vec<WorkspaceGroup> {
                     if fpath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                         continue;
                     }
-                    if let Some(summary) = parse_session_summary(&fpath) {
+                    if let Some(mut summary) = parse_session_summary(&fpath) {
+                        if is_archived(&summary.id, &summary.path) {
+                            continue;
+                        }
+                        summary.title =
+                            resolve_title(&summary.id, &summary.path, summary.title.clone());
                         let canon =
                             fs::canonicalize(&summary.cwd).unwrap_or_else(|_| summary.cwd.clone());
                         if let Some(slot) = by_cwd.get_mut(&canon) {
@@ -114,6 +146,9 @@ pub fn scan_workspace_groups(pinned: &[PathBuf]) -> Vec<WorkspaceGroup> {
 
     // Merge unified multi-backend sessions (claude, codex, cursor, opencode, agy, pi)
     for (fpath, sess) in session_store::scan_unified_sessions() {
+        if sess.archived || is_archived(&sess.id, &fpath) {
+            continue;
+        }
         let canon = fs::canonicalize(&sess.cwd).unwrap_or_else(|_| sess.cwd.clone());
         if let Some(slot) = by_cwd.get_mut(&canon) {
             // Avoid duplicating a Pi session if its native JSONL is already listed
@@ -125,11 +160,12 @@ pub fn scan_workspace_groups(pinned: &[PathBuf]) -> Vec<WorkspaceGroup> {
             if dup_pi {
                 continue;
             }
-            let title = if sess.title.trim().is_empty() {
+            let derived = if sess.title.trim().is_empty() {
                 session_store::derive_session_title(&sess.items, sess.backend)
             } else {
                 sess.title
             };
+            let title = resolve_title(&sess.id, &fpath, derived);
             slot.push(SessionSummary {
                 id: sess.id,
                 path: fpath,
@@ -411,6 +447,7 @@ fn split_inline_think_tags(input: &str) -> (String, String) {
     (String::new(), input.to_string())
 }
 
+#[allow(dead_code)]
 pub fn format_relative_time(dt: DateTime<Utc>) -> String {
     let secs = (Utc::now() - dt).num_seconds().max(0);
     if secs < 60 {

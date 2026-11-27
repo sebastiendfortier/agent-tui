@@ -1,6 +1,7 @@
 use crate::backend::BackendKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -111,6 +112,10 @@ pub struct AppConfig {
     pub notify_on_complete: bool,
     /// Explicitly added workspaces shown in the left sidebar (Antigravity-style clean list).
     pub pinned_workspaces: Vec<PathBuf>,
+    /// Archived conversation keys (session IDs or file paths) hidden from the sidebar.
+    pub archived_sessions: Vec<String>,
+    /// Custom user-assigned conversation titles keyed by session ID or file path.
+    pub custom_titles: BTreeMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -127,12 +132,26 @@ impl Default for AppConfig {
             permission_policy: PermissionPolicy::FullAuto,
             notify_on_complete: true,
             pinned_workspaces: Vec::new(),
+            archived_sessions: Vec::new(),
+            custom_titles: BTreeMap::new(),
         }
     }
 }
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
+        if let Ok(p) = std::env::var("AGENT_TUI_CONFIG_PATH") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+        #[cfg(test)]
+        {
+            std::env::temp_dir()
+                .join(format!("agent-tui-test-cfg-{}", std::process::id()))
+                .join("config.json")
+        }
+        #[cfg(not(test))]
         dirs::config_dir()
             .unwrap_or_else(|| {
                 dirs::home_dir()

@@ -2,6 +2,18 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.3] - 2026-11-27
+
+### Added
+- **Antigravity-Style Left Pane**: Rebuilt sidebar navigation with `+ New Conversation`, `◷ Automations`, `⚙ Customizations`, and a dedicated `PROJECTS` section showing each workspace's short folder name with a matching single-cell folder icon (`◰`) and a per-project `+` button to start a new conversation directly in that folder.
+- **Per-Conversation Controls & Live Busy State**: Each conversation shows its prompt-derived (or custom) title, an animated spinner (`⠋`…`⠏`) when its agent is actively working, an Archive (`⊟`) button to archive & remove it from the sidebar, and a 3-vertical-dot menu (`⋮`) to rename or archive it.
+- **Automations Modal**: Manage scheduled prompts (`a` to add, `d`/`×` to cancel) directly from the sidebar `◷ Automations` item.
+- **Uniform Single-Cell Icon Set**: All sidebar icons are strictly 1-cell-wide Unicode glyphs for crisp alignment across monospace terminals.
+
+### Fixed
+- **Hermetic Test Config & Session Isolation**: Unit tests no longer touch `~/.config/agent-tui/config.json` or `~/.config/agent-tui/sessions/` (honoring `AGENT_TUI_CONFIG_PATH` / `AGENT_TUI_SESSION_DIR` and defaulting to temp paths in test builds).
+- **Clean Project Filtering & Deduplication**: Non-existent pinned directories are automatically skipped, and active live sessions are no longer duplicated alongside their saved session entries.
+
 ## [0.1.2] - 2026-11-27
 
 ### Added

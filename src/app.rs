@@ -312,7 +312,32 @@ pub enum ActiveModal {
         detail: String,
         allow_option_id: String,
     },
+    Automations {
+        selected: usize,
+        input: String,
+        adding: bool,
+    },
+    ConversationMenu {
+        target: ConversationTarget,
+        current_title: String,
+        selected: usize,
+    },
+    RenameConversation {
+        target: ConversationTarget,
+        input: String,
+    },
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationTarget {
+    Live {
+        live_idx: usize,
+    },
+    Saved {
+        group_idx: usize,
+        session_idx: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +371,7 @@ pub enum ChatItem {
 pub struct LiveSession {
     pub key: String,
     pub title: String,
+    pub custom_title: bool,
     /// Workspace root shown in sidebar (original repo root if running in a worktree).
     pub cwd: PathBuf,
     /// Actual execution directory if isolated in a git worktree.
@@ -362,7 +388,10 @@ pub struct LiveSession {
 
 #[derive(Debug, Clone)]
 pub enum SidebarRow {
-    NewAgent,
+    NewConversation,
+    Automations,
+    Customizations,
+    ProjectsHeader,
     Workspace {
         group_idx: usize,
     },
@@ -373,6 +402,12 @@ pub enum SidebarRow {
         group_idx: usize,
         session_idx: usize,
     },
+}
+
+impl SidebarRow {
+    pub fn is_selectable(&self) -> bool {
+        !matches!(self, Self::ProjectsHeader)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +432,13 @@ pub struct HitRegions {
     pub inspector_divider_y: Option<u16>,
     pub sidebar_rows: Vec<(u16, SidebarRow)>,
     pub sidebar_remove_btns: Vec<(Rect, usize)>,
+    pub sidebar_project_add_btns: Vec<(Rect, usize)>,
+    pub sidebar_archive_btns: Vec<(Rect, ConversationTarget)>,
+    pub sidebar_menu_btns: Vec<(Rect, ConversationTarget)>,
+    pub automations_rows: Vec<(u16, usize)>,
+    pub automations_add_btn: Rect,
+    pub automations_del_btns: Vec<(Rect, usize)>,
+    pub conv_menu_rows: Vec<(u16, usize)>,
     pub chat_toggles: Vec<(u16, usize, bool)>,
     pub chat_copy_btns: Vec<(Rect, usize)>,
     pub mode_pill: Rect,
@@ -577,7 +619,11 @@ impl App {
         let config = AppConfig::load();
         set_theme_preset(config.theme);
         // Antigravity-style: start clean with only pinned workspaces (empty until user opens one)
-        let workspaces = scan_workspace_groups(&config.pinned_workspaces);
+        let workspaces = scan_workspace_groups(
+            &config.pinned_workspaces,
+            &config.archived_sessions,
+            &config.custom_titles,
+        );
         let git = collect_git_snapshot(&cwd);
         let workspace_files = scan_workspace_files(&cwd, 500);
         let customizations = scan_customizations(&cwd);
@@ -725,11 +771,17 @@ impl App {
     }
 
     pub fn open_new_agent_modal(&mut self) {
-        let base_dir = if self.workspaces.is_empty() {
-            dirs::home_dir().unwrap_or_else(|| self.cwd.clone())
-        } else {
-            self.cwd.clone()
-        };
+        self.open_new_agent_modal_in(None);
+    }
+
+    pub fn open_new_agent_modal_in(&mut self, dir: Option<PathBuf>) {
+        let base_dir = dir.unwrap_or_else(|| {
+            if self.workspaces.is_empty() {
+                dirs::home_dir().unwrap_or_else(|| self.cwd.clone())
+            } else {
+                self.cwd.clone()
+            }
+        });
         let folder = base_dir.display().to_string();
         let branches = list_git_branches(&base_dir);
         let cur_branch = if base_dir == self.cwd {
@@ -775,6 +827,189 @@ impl App {
             thinking_idx,
             field: 1, // focus Folder by default so user can type/browse immediately
         });
+    }
+
+    pub fn open_automations(&mut self) {
+        self.modal = ActiveModal::Automations {
+            selected: 0,
+            input: String::new(),
+            adding: false,
+        };
+    }
+
+    pub fn conversation_title(&self, target: &ConversationTarget) -> String {
+        match target {
+            ConversationTarget::Live { live_idx } => self
+                .live_sessions
+                .get(*live_idx)
+                .map(|s| s.title.clone())
+                .unwrap_or_default(),
+            ConversationTarget::Saved {
+                group_idx,
+                session_idx,
+            } => self
+                .workspaces
+                .get(*group_idx)
+                .and_then(|g| g.sessions.get(*session_idx))
+                .map(|s| s.title.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn open_conversation_menu(&mut self, target: ConversationTarget) {
+        let current_title = self.conversation_title(&target);
+        self.modal = ActiveModal::ConversationMenu {
+            target,
+            current_title,
+            selected: 0,
+        };
+    }
+
+    pub fn open_rename_conversation(&mut self, target: ConversationTarget) {
+        let input = self.conversation_title(&target);
+        self.modal = ActiveModal::RenameConversation { target, input };
+    }
+
+    pub fn archive_conversation(&mut self, target: ConversationTarget) {
+        match target {
+            ConversationTarget::Live { live_idx } => {
+                if live_idx >= self.live_sessions.len() {
+                    return;
+                }
+                let removed = self.live_sessions.remove(live_idx);
+                let uid = removed.unified_id.clone();
+                if !self.config.archived_sessions.contains(&uid) {
+                    self.config.archived_sessions.push(uid.clone());
+                }
+                if let Some(ref bsid) = removed.backend_session_id {
+                    if !self.config.archived_sessions.contains(bsid) {
+                        self.config.archived_sessions.push(bsid.clone());
+                    }
+                }
+                // Also mark unified file archived on disk if it exists
+                let fpath = session_store::unified_sessions_dir().join(format!(
+                    "{}.json",
+                    session_store::safe_session_filename(&uid)
+                ));
+                if fpath.is_file() {
+                    let _ = session_store::archive_session_file(&fpath);
+                }
+                // If archiving the active session, clear the active chat view
+                if removed.key == self.active_session_key {
+                    self.items.clear();
+                    self.is_streaming = false;
+                    self.active_session_path = None;
+                    self.active_backend_session_id = None;
+                    self.active_unified_id = self.alloc_unified_id(&self.active_session_key);
+                }
+                self.config.save();
+                self.refresh_sessions();
+                self.toast(format!("Archived: {}", removed.title));
+            }
+            ConversationTarget::Saved {
+                group_idx,
+                session_idx,
+            } => {
+                let Some(session) = self
+                    .workspaces
+                    .get(group_idx)
+                    .and_then(|g| g.sessions.get(session_idx))
+                    .cloned()
+                else {
+                    return;
+                };
+                if session.is_unified {
+                    let _ = session_store::archive_session_file(&session.path);
+                }
+                let pstr = session.path.display().to_string();
+                if !session.id.is_empty() && !self.config.archived_sessions.contains(&session.id) {
+                    self.config.archived_sessions.push(session.id.clone());
+                }
+                if !self.config.archived_sessions.contains(&pstr) {
+                    self.config.archived_sessions.push(pstr);
+                }
+                if self.active_session_path.as_ref() == Some(&session.path) {
+                    self.items.clear();
+                    self.is_streaming = false;
+                    self.active_session_path = None;
+                }
+                self.config.save();
+                self.refresh_sessions();
+                self.toast(format!("Archived: {}", session.title));
+            }
+        }
+    }
+
+    pub fn rename_conversation(&mut self, target: ConversationTarget, new_title: &str) {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            self.toast("Conversation title cannot be empty");
+            return;
+        }
+        let title = trimmed.to_string();
+        match target {
+            ConversationTarget::Live { live_idx } => {
+                if let Some(ls) = self.live_sessions.get_mut(live_idx) {
+                    ls.title = title.clone();
+                    ls.custom_title = true;
+                    let uid = ls.unified_id.clone();
+                    let is_active = ls.key == self.active_session_key;
+                    let is_pi = ls.backend == BackendKind::Pi;
+                    let bsid = ls.backend_session_id.clone();
+                    self.config.custom_titles.insert(uid.clone(), title.clone());
+                    if let Some(ref b) = bsid {
+                        self.config.custom_titles.insert(b.clone(), title.clone());
+                    }
+                    let fpath = session_store::unified_sessions_dir().join(format!(
+                        "{}.json",
+                        session_store::safe_session_filename(&uid)
+                    ));
+                    if fpath.is_file() {
+                        let _ = session_store::rename_session_file(&fpath, &title);
+                    }
+                    if is_active && is_pi {
+                        self.pending_actions
+                            .push(PendingAction::RenameSession(title.clone()));
+                    }
+                    self.config.save();
+                    self.refresh_sessions();
+                    self.toast(format!("Renamed: {title}"));
+                }
+            }
+            ConversationTarget::Saved {
+                group_idx,
+                session_idx,
+            } => {
+                let Some(session) = self
+                    .workspaces
+                    .get(group_idx)
+                    .and_then(|g| g.sessions.get(session_idx))
+                    .cloned()
+                else {
+                    return;
+                };
+                if session.is_unified {
+                    let _ = session_store::rename_session_file(&session.path, &title);
+                }
+                if !session.id.is_empty() {
+                    self.config
+                        .custom_titles
+                        .insert(session.id.clone(), title.clone());
+                }
+                self.config
+                    .custom_titles
+                    .insert(session.path.display().to_string(), title.clone());
+                if self.active_session_path.as_ref() == Some(&session.path)
+                    && self.backend == BackendKind::Pi
+                {
+                    self.pending_actions
+                        .push(PendingAction::RenameSession(title.clone()));
+                }
+                self.config.save();
+                self.refresh_sessions();
+                self.toast(format!("Renamed: {title}"));
+            }
+        }
     }
 
     pub fn alloc_unified_id(&self, key: &str) -> String {
@@ -835,7 +1070,9 @@ impl App {
             .iter_mut()
             .find(|s| s.key == self.active_session_key)
         {
-            existing.title = title;
+            if !existing.custom_title {
+                existing.title = title;
+            }
             existing.cwd = group_cwd;
             existing.worktree_path = worktree_path;
             existing.backend = self.backend;
@@ -846,11 +1083,18 @@ impl App {
             existing.pi_state = self.pi_state.clone();
             existing.total_tokens = self.total_tokens.clone();
         } else {
+            let (resolved_title, is_custom) = self
+                .config
+                .custom_titles
+                .get(&self.active_unified_id)
+                .map(|t| (t.clone(), true))
+                .unwrap_or((title, false));
             self.live_sessions.insert(
                 0,
                 LiveSession {
                     key: self.active_session_key.clone(),
-                    title,
+                    title: resolved_title,
+                    custom_title: is_custom,
                     cwd: group_cwd,
                     worktree_path,
                     backend: self.backend,
@@ -887,7 +1131,13 @@ impl App {
             return;
         }
         let saved_items = Self::to_saved_items(&self.items);
-        let title = session_store::derive_session_title(&saved_items, self.backend);
+        let derived = session_store::derive_session_title(&saved_items, self.backend);
+        let title = self
+            .config
+            .custom_titles
+            .get(&self.active_unified_id)
+            .cloned()
+            .unwrap_or(derived);
         let (group_cwd, worktree_path) = self.active_workspace_paths();
         let sess = SavedSession {
             id: self.active_unified_id.clone(),
@@ -902,6 +1152,7 @@ impl App {
                 .clone()
                 .or_else(|| self.pi_state.session_file.clone()),
             updated_at: Utc::now(),
+            archived: false,
             items: saved_items,
         };
         let _ = session_store::save_session(&sess);
@@ -933,6 +1184,7 @@ impl App {
                 .clone()
                 .or_else(|| ls.pi_state.session_file.clone()),
             updated_at: Utc::now(),
+            archived: false,
             items: saved_items,
         };
         let _ = session_store::save_session(&sess);
@@ -1232,8 +1484,22 @@ impl App {
         if self.hits.chat_copy_btns.iter().any(|(r, _)| hit(*r)) {
             return Some("Copy message to local desktop clipboard (OSC 52)");
         }
+        if self
+            .hits
+            .sidebar_project_add_btns
+            .iter()
+            .any(|(r, _)| hit(*r))
+        {
+            return Some("Start a new conversation in this project");
+        }
+        if self.hits.sidebar_archive_btns.iter().any(|(r, _)| hit(*r)) {
+            return Some("Archive conversation (removes from sidebar)");
+        }
+        if self.hits.sidebar_menu_btns.iter().any(|(r, _)| hit(*r)) {
+            return Some("Conversation options (Rename / Archive)");
+        }
         if self.hits.sidebar_remove_btns.iter().any(|(r, _)| hit(*r)) {
-            return Some("Remove workspace from sidebar (does not delete files on disk)");
+            return Some("Remove project from sidebar (does not delete files on disk)");
         }
         None
     }
@@ -1355,7 +1621,11 @@ impl App {
             .filter(|w| w.collapsed)
             .map(|w| w.cwd.clone())
             .collect();
-        let mut groups = scan_workspace_groups(&self.config.pinned_workspaces);
+        let mut groups = scan_workspace_groups(
+            &self.config.pinned_workspaces,
+            &self.config.archived_sessions,
+            &self.config.custom_titles,
+        );
         for g in &mut groups {
             if prev_collapsed.contains(&g.cwd) {
                 g.collapsed = true;
@@ -1365,34 +1635,58 @@ impl App {
     }
 
     pub fn visible_sidebar_rows(&self) -> Vec<SidebarRow> {
-        let mut rows = vec![SidebarRow::NewAgent];
+        let mut rows = vec![
+            SidebarRow::NewConversation,
+            SidebarRow::Automations,
+            SidebarRow::Customizations,
+            SidebarRow::ProjectsHeader,
+        ];
         let filter = self.sidebar_filter.to_lowercase();
         for (gi, g) in self.workspaces.iter().enumerate() {
             let group_matches = filter.is_empty() || g.label.to_lowercase().contains(&filter);
+            let live_for_group: Vec<usize> = self
+                .live_sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, ls)| {
+                    ls.cwd == g.cwd
+                        && (filter.is_empty()
+                            || group_matches
+                            || ls.title.to_lowercase().contains(&filter))
+                })
+                .map(|(li, _)| li)
+                .collect();
             let matching_sessions: Vec<usize> = g
                 .sessions
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
-                    filter.is_empty() || group_matches || s.title.to_lowercase().contains(&filter)
+                    // Avoid showing a saved session twice if it is already in live_sessions
+                    let already_live = self.live_sessions.iter().any(|ls| {
+                        ls.cwd == g.cwd
+                            && ((!s.id.is_empty() && ls.unified_id == s.id)
+                                || ls.backend_session_id.as_deref()
+                                    == Some(s.path.to_string_lossy().as_ref()))
+                    });
+                    !already_live
+                        && (filter.is_empty()
+                            || group_matches
+                            || s.title.to_lowercase().contains(&filter))
                 })
                 .map(|(si, _)| si)
                 .collect();
 
-            if !filter.is_empty() && !group_matches && matching_sessions.is_empty() {
+            if !filter.is_empty()
+                && !group_matches
+                && live_for_group.is_empty()
+                && matching_sessions.is_empty()
+            {
                 continue;
             }
             rows.push(SidebarRow::Workspace { group_idx: gi });
             if !g.collapsed || !filter.is_empty() {
-                // Live parallel sessions for this workspace first!
-                for (li, ls) in self.live_sessions.iter().enumerate() {
-                    if ls.cwd == g.cwd
-                        && (filter.is_empty()
-                            || group_matches
-                            || ls.title.to_lowercase().contains(&filter))
-                    {
-                        rows.push(SidebarRow::LiveSession { live_idx: li });
-                    }
+                for li in live_for_group {
+                    rows.push(SidebarRow::LiveSession { live_idx: li });
                 }
                 for si in matching_sessions {
                     rows.push(SidebarRow::Session {
@@ -1818,7 +2112,10 @@ impl App {
 
     pub fn activate_sidebar_row(&mut self, row: SidebarRow) {
         match row {
-            SidebarRow::NewAgent => self.open_new_agent_modal(),
+            SidebarRow::NewConversation => self.open_new_agent_modal(),
+            SidebarRow::Automations => self.open_automations(),
+            SidebarRow::Customizations => self.open_customizations(),
+            SidebarRow::ProjectsHeader => {}
             SidebarRow::Workspace { group_idx } => {
                 if let Some(g) = self.workspaces.get_mut(group_idx) {
                     g.collapsed = !g.collapsed;
@@ -2866,6 +3163,7 @@ mod tests {
             title: "Refactor parser".into(),
             backend_session_id: Some("claude-sess-xyz".into()),
             updated_at: Utc::now(),
+            archived: false,
             items: App::to_saved_items(&app.items),
         };
         let path = session_store::save_session_to(&store_dir, &saved).unwrap();
@@ -3082,5 +3380,135 @@ mod tests {
         app.input = "/schedule clear".into();
         app.submit_composer();
         assert!(app.scheduler.is_empty());
+    }
+
+    #[test]
+    fn archive_rename_dedup_and_project_add_end_to_end() {
+        let proj = std::env::temp_dir().join(format!("ag-e2e-proj-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&proj);
+        let proj_canon = std::fs::canonicalize(&proj).unwrap_or(proj.clone());
+        let mut app = App::new(proj_canon.clone(), "/usr/bin/pi".into());
+        let store_dir = std::env::temp_dir().join(format!("ag-e2e-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store_dir);
+        let _ = std::fs::create_dir_all(&store_dir);
+
+        let saved = SavedSession {
+            id: format!("e2e-sess-{}", std::process::id()),
+            backend: BackendKind::Pi,
+            cwd: proj_canon.clone(),
+            worktree_path: None,
+            branch: Some("main".into()),
+            model_id: None,
+            title: "Initial prompt title".into(),
+            backend_session_id: None,
+            updated_at: Utc::now(),
+            archived: false,
+            items: vec![SavedChatItem::User {
+                text: "Initial prompt title".into(),
+            }],
+        };
+        let path = session_store::save_session(&saved).unwrap();
+        app.pin_workspace(proj_canon.clone());
+        let group_idx = app
+            .workspaces
+            .iter()
+            .position(|g| g.cwd == proj_canon)
+            .expect("pinned workspace should be scanned");
+        let session_idx = app.workspaces[group_idx]
+            .sessions
+            .iter()
+            .position(|s| s.id == saved.id)
+            .expect("saved session should appear under pinned project");
+
+        // Live session with same unified_id must deduplicate the saved row in visible_sidebar_rows
+        app.live_sessions.push(LiveSession {
+            key: "s9".into(),
+            title: "Initial prompt title".into(),
+            custom_title: false,
+            cwd: proj_canon.clone(),
+            worktree_path: None,
+            backend: BackendKind::Pi,
+            backend_session_id: None,
+            unified_id: saved.id.clone(),
+            items: vec![ChatItem::User {
+                text: "Initial prompt title".into(),
+            }],
+            is_streaming: false,
+            unread_done: false,
+            pi_state: PiState::default(),
+            total_tokens: TokenUsage::default(),
+        });
+        let rows = app.visible_sidebar_rows();
+        let live_count = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::LiveSession { .. }))
+            .count();
+        let saved_count = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::Session { .. }))
+            .count();
+        assert_eq!(live_count, 1);
+        assert_eq!(
+            saved_count, 0,
+            "duplicate saved row should be hidden while live"
+        );
+
+        // Rename persisted session on disk and verify refresh_sessions keeps the new title
+        app.rename_conversation(
+            ConversationTarget::Saved {
+                group_idx,
+                session_idx,
+            },
+            "Renamed Conversation",
+        );
+        let reloaded = session_store::load_session_file(&path).unwrap();
+        assert_eq!(reloaded.title, "Renamed Conversation");
+        let group_idx = app
+            .workspaces
+            .iter()
+            .position(|g| g.cwd == proj_canon)
+            .unwrap();
+        let session_idx = app.workspaces[group_idx]
+            .sessions
+            .iter()
+            .position(|s| s.id == saved.id)
+            .unwrap();
+        assert_eq!(
+            app.workspaces[group_idx].sessions[session_idx].title,
+            "Renamed Conversation"
+        );
+
+        // Archive persisted session on disk and verify it disappears from refreshed sidebar
+        app.archive_conversation(ConversationTarget::Saved {
+            group_idx,
+            session_idx,
+        });
+        let archived = session_store::load_session_file(&path).unwrap();
+        assert!(archived.archived);
+        let group_idx = app
+            .workspaces
+            .iter()
+            .position(|g| g.cwd == proj_canon)
+            .unwrap();
+        assert!(
+            !app.workspaces[group_idx]
+                .sessions
+                .iter()
+                .any(|s| s.id == saved.id),
+            "archived session must be removed from sidebar"
+        );
+
+        // Project [+] opens modal pre-filled with that project's folder
+        app.open_new_agent_modal_in(Some(proj_canon.clone()));
+        match &app.modal {
+            ActiveModal::NewAgent(form) => {
+                assert_eq!(form.folder, proj_canon.display().to_string());
+            }
+            other => panic!("expected NewAgent modal, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 }

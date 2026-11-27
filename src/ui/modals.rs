@@ -28,7 +28,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
             let block = Block::default()
                 .title(Span::styled(
-                    " + New Agent (F3: Browse · Tab: fzf · F2: yazi · ↑/↓ field · ↵ start) ",
+                    " + New Conversation (F3: Browse · Tab: fzf · F2: yazi · ↑/↓ field · ↵ start) ",
                     Style::default()
                         .fg(Theme::accent())
                         .add_modifier(Modifier::BOLD),
@@ -1120,6 +1120,274 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     ),
                     Span::styled("Deny", Style::default().fg(Theme::text_soft())),
                 ]),
+            ];
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+
+        ActiveModal::Automations {
+            selected,
+            input,
+            adding,
+        } => {
+            let popup = centered_rect(area, 76, 20);
+            app.hits.modal_rect = popup;
+            frame.render_widget(Clear, popup);
+
+            let block = Block::default()
+                .title(Span::styled(
+                    " ◷ Automations (a: Add · d: Delete · Esc: Close) ",
+                    Style::default()
+                        .fg(Theme::accent())
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Theme::border_active()))
+                .style(Style::default().bg(Theme::card_bg()));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(4),
+                    Constraint::Length(2),
+                ])
+                .split(inner);
+
+            // Header bar with [+ Add Automation] button
+            let add_lbl = " + Add Automation ";
+            let add_w = add_lbl.chars().count() as u16;
+            app.hits.automations_add_btn = Rect::new(chunks[0].x + 1, chunks[0].y, add_w, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        add_lbl,
+                        Style::default()
+                            .fg(Theme::bg())
+                            .bg(Theme::accent())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "   Format: 15m <prompt>  or  every 1h <prompt>",
+                        Style::default().fg(Theme::dim()),
+                    ),
+                ])),
+                chunks[0],
+            );
+
+            // Divider
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(chunks[1].width as usize),
+                    Style::default().fg(Theme::border()),
+                ))),
+                chunks[1],
+            );
+
+            // Task list
+            let tasks = app.scheduler.tasks();
+            let now = std::time::Instant::now();
+            let mut list_lines: Vec<Line<'static>> = Vec::new();
+            if tasks.is_empty() {
+                list_lines.push(Line::from(""));
+                list_lines.push(Line::from(Span::styled(
+                    "  No scheduled automations yet.",
+                    Style::default().fg(Theme::muted()),
+                )));
+                list_lines.push(Line::from(Span::styled(
+                    "  Press 'a' or click [+ Add Automation] to schedule a prompt.",
+                    Style::default().fg(Theme::dim()),
+                )));
+            } else {
+                let row_w = chunks[2].width as usize;
+                for (i, t) in tasks.iter().enumerate() {
+                    let y = chunks[2].y + i as u16;
+                    if y >= chunks[2].y + chunks[2].height {
+                        break;
+                    }
+                    let is_sel = i == *selected && !*adding;
+                    let bg = if is_sel {
+                        Theme::selection_bg()
+                    } else {
+                        Theme::card_bg()
+                    };
+                    app.hits.automations_rows.push((y, i));
+                    let del_lbl = " × ";
+                    let del_x = chunks[2].x + chunks[2].width.saturating_sub(3);
+                    app.hits
+                        .automations_del_btns
+                        .push((Rect::new(del_x, y, 3, 1), t.id));
+
+                    let kind = if t.recurring {
+                        format!(
+                            "every {}",
+                            crate::scheduler::format_duration_short(t.interval)
+                        )
+                    } else {
+                        "once".to_string()
+                    };
+                    let rem = crate::scheduler::format_duration_short(
+                        t.next_run.saturating_duration_since(now),
+                    );
+                    let meta = format!(" #{} [{} · in {}] ", t.id, kind, rem);
+                    let max_prompt = row_w.saturating_sub(meta.chars().count() + 6);
+                    let prompt = truncate_chars(&t.prompt, max_prompt);
+                    let pad =
+                        row_w.saturating_sub(meta.chars().count() + prompt.chars().count() + 5);
+                    list_lines.push(Line::from(vec![
+                        Span::styled(
+                            if is_sel { " ▸" } else { "  " },
+                            Style::default().fg(Theme::accent()).bg(bg),
+                        ),
+                        Span::styled(meta, Style::default().fg(Theme::accent_cyan()).bg(bg)),
+                        Span::styled(prompt, Style::default().fg(Theme::text()).bg(bg)),
+                        Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                        Span::styled(del_lbl, Style::default().fg(Theme::red()).bg(bg)),
+                    ]));
+                }
+            }
+            frame.render_widget(Paragraph::new(list_lines), chunks[2]);
+
+            // Bottom input bar when adding
+            let bottom_lines = if *adding {
+                vec![
+                    Line::from(Span::styled(
+                        "─".repeat(chunks[3].width as usize),
+                        Style::default().fg(Theme::border()),
+                    )),
+                    Line::from(vec![
+                        Span::styled(" Schedule: ", Style::default().fg(Theme::accent_cyan())),
+                        Span::styled(
+                            input.clone(),
+                            Style::default()
+                                .fg(Theme::text())
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("▏", Style::default().fg(Theme::accent())),
+                    ]),
+                ]
+            } else {
+                vec![
+                    Line::from(Span::styled(
+                        "─".repeat(chunks[3].width as usize),
+                        Style::default().fg(Theme::border()),
+                    )),
+                    Line::from(Span::styled(
+                        "  [a] New automation   [d / ×] Cancel selected   [Esc] Close",
+                        Style::default().fg(Theme::muted()),
+                    )),
+                ]
+            };
+            frame.render_widget(Paragraph::new(bottom_lines), chunks[3]);
+        }
+
+        ActiveModal::ConversationMenu {
+            current_title,
+            selected,
+            ..
+        } => {
+            let popup = centered_rect(area, 48, 8);
+            app.hits.modal_rect = popup;
+            frame.render_widget(Clear, popup);
+
+            let title = format!(" ⋮ {} ", truncate_chars(current_title, 36));
+            let block = Block::default()
+                .title(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(Theme::accent())
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Theme::border_active()))
+                .style(Style::default().bg(Theme::card_bg()));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let options = [("Rename conversation", "r"), ("Archive conversation", "a")];
+            let mut lines = vec![Line::from("")];
+            for (i, (lbl, key)) in options.iter().enumerate() {
+                let y = inner.y + lines.len() as u16;
+                app.hits.conv_menu_rows.push((y, i));
+                let is_sel = i == *selected;
+                let bg = if is_sel {
+                    Theme::selection_bg()
+                } else {
+                    Theme::card_bg()
+                };
+                let pad = (inner.width as usize).saturating_sub(lbl.len() + key.len() + 7);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_sel { " ▸ " } else { "   " },
+                        Style::default().fg(Theme::accent()).bg(bg),
+                    ),
+                    Span::styled(
+                        (*lbl).to_string(),
+                        Style::default()
+                            .fg(if i == 1 { Theme::red() } else { Theme::text() })
+                            .bg(bg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                    Span::styled(
+                        format!("[{key}] "),
+                        Style::default().fg(Theme::dim()).bg(bg),
+                    ),
+                ]));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ↵ Select · Esc Cancel",
+                Style::default().fg(Theme::muted()),
+            )));
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+
+        ActiveModal::RenameConversation { input, .. } => {
+            let popup = centered_rect(area, 60, 8);
+            app.hits.modal_rect = popup;
+            frame.render_widget(Clear, popup);
+
+            let block = Block::default()
+                .title(Span::styled(
+                    " Rename Conversation (↵ Save · Esc Cancel) ",
+                    Style::default()
+                        .fg(Theme::accent())
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Theme::border_active()))
+                .style(Style::default().bg(Theme::card_bg()));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let lines = vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  Title: ", Style::default().fg(Theme::muted())),
+                    Span::styled(
+                        truncate_chars(input, inner.width.saturating_sub(12) as usize),
+                        Style::default()
+                            .fg(Theme::text())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("▏", Style::default().fg(Theme::accent())),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  [Enter] Save   [Ctrl+U] Clear   [Esc] Cancel",
+                    Style::default().fg(Theme::muted()),
+                )),
             ];
             frame.render_widget(Paragraph::new(lines), inner);
         }

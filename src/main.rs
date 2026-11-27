@@ -863,22 +863,108 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if !rows.is_empty() {
-                app.sidebar_selected = (app.sidebar_selected + 1).min(rows.len() - 1);
+                let mut next = (app.sidebar_selected + 1).min(rows.len() - 1);
+                while next + 1 < rows.len() && !rows[next].is_selectable() {
+                    next += 1;
+                }
+                if rows[next].is_selectable() {
+                    app.sidebar_selected = next;
+                }
             }
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            app.sidebar_selected = app.sidebar_selected.saturating_sub(1);
+            let mut prev = app.sidebar_selected.saturating_sub(1);
+            while prev > 0 && !rows[prev].is_selectable() {
+                prev = prev.saturating_sub(1);
+            }
+            if rows.get(prev).map(|r| r.is_selectable()).unwrap_or(false) {
+                app.sidebar_selected = prev;
+            }
         }
         KeyCode::Enter | KeyCode::Char(' ') => {
             if let Some(row) = rows.get(app.sidebar_selected).cloned() {
                 app.activate_sidebar_row(row);
             }
         }
-        KeyCode::Char('x') | KeyCode::Delete => {
+        KeyCode::Char('+') | KeyCode::Char('n') => {
             if let Some(app::SidebarRow::Workspace { group_idx }) = rows.get(app.sidebar_selected) {
-                app.remove_workspace(*group_idx);
+                if let Some(g) = app.workspaces.get(*group_idx) {
+                    let cwd = g.cwd.clone();
+                    app.open_new_agent_modal_in(Some(cwd));
+                }
             }
         }
+        KeyCode::Char('a') => match rows.get(app.sidebar_selected) {
+            Some(app::SidebarRow::LiveSession { live_idx }) => {
+                app.archive_conversation(app::ConversationTarget::Live {
+                    live_idx: *live_idx,
+                });
+            }
+            Some(app::SidebarRow::Session {
+                group_idx,
+                session_idx,
+            }) => {
+                app.archive_conversation(app::ConversationTarget::Saved {
+                    group_idx: *group_idx,
+                    session_idx: *session_idx,
+                });
+            }
+            _ => {}
+        },
+        KeyCode::Char('r') => match rows.get(app.sidebar_selected) {
+            Some(app::SidebarRow::LiveSession { live_idx }) => {
+                app.open_rename_conversation(app::ConversationTarget::Live {
+                    live_idx: *live_idx,
+                });
+            }
+            Some(app::SidebarRow::Session {
+                group_idx,
+                session_idx,
+            }) => {
+                app.open_rename_conversation(app::ConversationTarget::Saved {
+                    group_idx: *group_idx,
+                    session_idx: *session_idx,
+                });
+            }
+            _ => {}
+        },
+        KeyCode::Char('m') => match rows.get(app.sidebar_selected) {
+            Some(app::SidebarRow::LiveSession { live_idx }) => {
+                app.open_conversation_menu(app::ConversationTarget::Live {
+                    live_idx: *live_idx,
+                });
+            }
+            Some(app::SidebarRow::Session {
+                group_idx,
+                session_idx,
+            }) => {
+                app.open_conversation_menu(app::ConversationTarget::Saved {
+                    group_idx: *group_idx,
+                    session_idx: *session_idx,
+                });
+            }
+            _ => {}
+        },
+        KeyCode::Char('x') | KeyCode::Delete => match rows.get(app.sidebar_selected) {
+            Some(app::SidebarRow::Workspace { group_idx }) => {
+                app.remove_workspace(*group_idx);
+            }
+            Some(app::SidebarRow::LiveSession { live_idx }) => {
+                app.archive_conversation(app::ConversationTarget::Live {
+                    live_idx: *live_idx,
+                });
+            }
+            Some(app::SidebarRow::Session {
+                group_idx,
+                session_idx,
+            }) => {
+                app.archive_conversation(app::ConversationTarget::Saved {
+                    group_idx: *group_idx,
+                    session_idx: *session_idx,
+                });
+            }
+            _ => {}
+        },
         KeyCode::Right | KeyCode::Char('l') => {
             app.focus = FocusPane::Composer;
         }
@@ -1099,6 +1185,12 @@ fn confirm_folder_browser(app: &mut App) {
 
 fn handle_modal_key(app: &mut App, key: KeyEvent) {
     if key.code == KeyCode::Esc {
+        if let ActiveModal::Automations { ref mut adding, .. } = app.modal {
+            if *adding {
+                *adding = false;
+                return;
+            }
+        }
         if let ActiveModal::FolderBrowser(browser) = &app.modal {
             let form = browser.return_form.clone();
             app.modal = ActiveModal::NewAgent(form);
@@ -1522,6 +1614,113 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             }
             _ => {}
         },
+        ActiveModal::Automations {
+            selected,
+            input,
+            adding,
+        } => {
+            if *adding {
+                match key.code {
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.clear();
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        input.push(c);
+                    }
+                    KeyCode::Enter => {
+                        let spec = input.clone();
+                        input.clear();
+                        *adding = false;
+                        if !spec.trim().is_empty() {
+                            app.handle_schedule_command(&spec);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let len = app.scheduler.len();
+                match key.code {
+                    KeyCode::Char('a') | KeyCode::Char('n') | KeyCode::Char('+') => {
+                        *adding = true;
+                        input.clear();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if len > 0 {
+                            *selected = (*selected + 1) % len;
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if len > 0 {
+                            *selected = if *selected == 0 {
+                                len - 1
+                            } else {
+                                *selected - 1
+                            };
+                        }
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Delete => {
+                        if let Some(id) = app.scheduler.tasks().get(*selected).map(|t| t.id) {
+                            app.scheduler.cancel(id);
+                            if *selected > 0 && *selected >= app.scheduler.len() {
+                                *selected = app.scheduler.len().saturating_sub(1);
+                            }
+                            app.toast(format!("Cancelled automation #{id}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ActiveModal::ConversationMenu {
+            target, selected, ..
+        } => match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                *selected = (*selected + 1) % 2;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                *selected = if *selected == 0 { 1 } else { 0 };
+            }
+            KeyCode::Char('r') => {
+                let t = target.clone();
+                app.open_rename_conversation(t);
+            }
+            KeyCode::Char('a') => {
+                let t = target.clone();
+                app.modal = ActiveModal::None;
+                app.archive_conversation(t);
+            }
+            KeyCode::Enter => {
+                let t = target.clone();
+                if *selected == 0 {
+                    app.open_rename_conversation(t);
+                } else {
+                    app.modal = ActiveModal::None;
+                    app.archive_conversation(t);
+                }
+            }
+            _ => {}
+        },
+        ActiveModal::RenameConversation { target, input } => match key.code {
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.clear();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.push(c);
+            }
+            KeyCode::Enter => {
+                let t = target.clone();
+                let new_title = input.clone();
+                app.modal = ActiveModal::None;
+                app.rename_conversation(t, &new_title);
+            }
+            _ => {}
+        },
         ActiveModal::Help => {
             if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
                 app.modal = ActiveModal::None;
@@ -1649,6 +1848,63 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                         return;
                     }
                 }
+                if let ActiveModal::Automations {
+                    ref mut selected,
+                    ref mut input,
+                    ref mut adding,
+                } = app.modal
+                {
+                    if contains(app.hits.automations_add_btn, x, y) {
+                        *adding = true;
+                        input.clear();
+                        return;
+                    }
+                    if let Some(&(_, task_id)) = app
+                        .hits
+                        .automations_del_btns
+                        .iter()
+                        .find(|(r, _)| contains(*r, x, y))
+                    {
+                        app.scheduler.cancel(task_id);
+                        if *selected > 0 && *selected >= app.scheduler.len() {
+                            *selected = app.scheduler.len().saturating_sub(1);
+                        }
+                        app.toast(format!("Cancelled automation #{task_id}"));
+                        return;
+                    }
+                    if let Some(&(_, row_idx)) =
+                        app.hits.automations_rows.iter().find(|(ry, _)| *ry == y)
+                    {
+                        *selected = row_idx;
+                        *adding = false;
+                        return;
+                    }
+                    if contains(app.hits.modal_rect, x, y) {
+                        return;
+                    }
+                }
+                if let ActiveModal::ConversationMenu { ref target, .. } = app.modal {
+                    if let Some(&(_, opt_idx)) =
+                        app.hits.conv_menu_rows.iter().find(|(ry, _)| *ry == y)
+                    {
+                        let t = target.clone();
+                        if opt_idx == 0 {
+                            app.open_rename_conversation(t);
+                        } else {
+                            app.modal = ActiveModal::None;
+                            app.archive_conversation(t);
+                        }
+                        return;
+                    }
+                    if contains(app.hits.modal_rect, x, y) {
+                        return;
+                    }
+                }
+                if matches!(app.modal, ActiveModal::RenameConversation { .. })
+                    && contains(app.hits.modal_rect, x, y)
+                {
+                    return;
+                }
                 app.modal = ActiveModal::None;
                 return;
             }
@@ -1758,9 +2014,41 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 return;
             }
 
-            // Sidebar remove [×] button or row click
+            // Sidebar project [+], conversation [⊟]/[⋮], remove [×], or row click
             if contains(app.hits.sidebar_rect, x, y) {
                 app.focus = FocusPane::Sidebar;
+                if let Some(&(_, gidx)) = app
+                    .hits
+                    .sidebar_project_add_btns
+                    .iter()
+                    .find(|(r, _)| contains(*r, x, y))
+                {
+                    if let Some(g) = app.workspaces.get(gidx) {
+                        let cwd = g.cwd.clone();
+                        app.open_new_agent_modal_in(Some(cwd));
+                    }
+                    return;
+                }
+                if let Some((_, target)) = app
+                    .hits
+                    .sidebar_archive_btns
+                    .iter()
+                    .find(|(r, _)| contains(*r, x, y))
+                    .cloned()
+                {
+                    app.archive_conversation(target);
+                    return;
+                }
+                if let Some((_, target)) = app
+                    .hits
+                    .sidebar_menu_btns
+                    .iter()
+                    .find(|(r, _)| contains(*r, x, y))
+                    .cloned()
+                {
+                    app.open_conversation_menu(target);
+                    return;
+                }
                 if let Some(&(_, gidx)) = app
                     .hits
                     .sidebar_remove_btns

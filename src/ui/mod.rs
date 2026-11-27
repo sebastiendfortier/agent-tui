@@ -2,7 +2,7 @@ mod chat;
 mod composer;
 mod inspector;
 mod modals;
-mod sidebar;
+pub mod sidebar;
 
 use crate::app::{ActiveModal, App};
 use crate::pi::sessions::shorten_path;
@@ -366,11 +366,14 @@ mod tests {
     fn renders_three_pane_welcome_and_model_pill() {
         let mut app = make_app();
         let screen = render_to_string(&mut app, 140, 40);
-        assert!(screen.contains("Agents"));
+        assert!(screen.contains("Antigravity"));
         assert!(screen.contains("Conversation"));
         assert!(screen.contains("Workspace & Terminal"));
         assert!(screen.contains("Qwen Coder"));
-        assert!(screen.contains("+ New Agent"));
+        assert!(screen.contains("+ New Conversation"));
+        assert!(screen.contains("Automations"));
+        assert!(screen.contains("Customizations"));
+        assert!(screen.contains("PROJECTS"));
         assert!(screen.contains("Mouse:ON"));
     }
 
@@ -479,7 +482,7 @@ mod tests {
 
         app.open_new_agent_modal();
         let new_agent_screen = render_to_string(&mut app, 120, 34);
-        assert!(new_agent_screen.contains("+ New Agent"));
+        assert!(new_agent_screen.contains("+ New Conversation"));
         assert!(new_agent_screen.contains("Branch"));
         assert!(new_agent_screen.contains("Worktree"));
         assert!(new_agent_screen.contains("Start Agent in Folder"));
@@ -613,5 +616,171 @@ mod tests {
             std::fs::Permissions::from_mode(0o755),
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidebar_icons_are_all_single_cell_width() {
+        use unicode_width::UnicodeWidthStr;
+        let icons = [
+            sidebar::ICON_NEW,
+            sidebar::ICON_AUTOMATIONS,
+            sidebar::ICON_CUSTOMIZATIONS,
+            sidebar::ICON_EXPANDED,
+            sidebar::ICON_COLLAPSED,
+            sidebar::ICON_FOLDER,
+            sidebar::ICON_PROJECT_ADD,
+            sidebar::ICON_ACTIVE,
+            sidebar::ICON_UNREAD,
+            sidebar::ICON_IDLE,
+            sidebar::ICON_ARCHIVE,
+            sidebar::ICON_MENU,
+        ];
+        for icon in icons {
+            assert_eq!(
+                icon.width(),
+                1,
+                "Sidebar icon `{icon}` must be exactly 1 terminal cell wide"
+            );
+        }
+        for tick in 0..SPINNER.len() {
+            assert_eq!(spinner_char(tick).width(), 1);
+        }
+    }
+
+    #[test]
+    fn antigravity_sidebar_renders_projects_conversations_actions_busy_and_modals() {
+        use crate::app::{ConversationTarget, LiveSession};
+        use crate::backend::BackendKind;
+        use crate::pi::rpc::{PiState, TokenUsage};
+        use crate::pi::sessions::{SessionSummary, WorkspaceGroup};
+        use chrono::Utc;
+        use std::path::PathBuf;
+
+        let mut app = make_app();
+        let proj_a = std::env::temp_dir().join(format!("ag-proj-a-{}", std::process::id()));
+        let proj_b = std::env::temp_dir().join(format!("ag-proj-b-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&proj_a);
+        let _ = std::fs::create_dir_all(&proj_b);
+
+        app.workspaces = vec![
+            WorkspaceGroup {
+                cwd: proj_a.clone(),
+                label: "alpha-app".into(),
+                collapsed: false,
+                sessions: vec![SessionSummary {
+                    id: "sess-1".into(),
+                    path: proj_a.join("s1.json"),
+                    cwd: proj_a.clone(),
+                    title: "Fix login flow".into(),
+                    modified: Utc::now(),
+                    message_count: 3,
+                    backend: BackendKind::Pi,
+                    is_unified: true,
+                    backend_session_id: None,
+                    worktree_path: None,
+                    model_id: None,
+                }],
+            },
+            WorkspaceGroup {
+                cwd: proj_b.clone(),
+                label: "beta-lib".into(),
+                collapsed: false,
+                sessions: vec![],
+            },
+        ];
+        app.live_sessions.push(LiveSession {
+            key: "s2".into(),
+            title: "Build sidebar UI".into(),
+            custom_title: false,
+            cwd: proj_a.clone(),
+            worktree_path: None,
+            backend: BackendKind::Pi,
+            backend_session_id: None,
+            unified_id: "live-uid-2".into(),
+            items: vec![ChatItem::User {
+                text: "Build sidebar UI".into(),
+            }],
+            is_streaming: true,
+            unread_done: false,
+            pi_state: PiState::default(),
+            total_tokens: TokenUsage::default(),
+        });
+        app.scheduler
+            .add(std::time::Duration::from_secs(60), true, "Run tests".into());
+
+        let screen = render_to_string(&mut app, 140, 40);
+        // Verify exact vertical order in left pane
+        let pos_new = screen.find("+ New Conversation").unwrap();
+        let pos_auto = screen.find("Automations").unwrap();
+        let pos_cust = screen.find("Customizations").unwrap();
+        let pos_proj = screen.find("PROJECTS").unwrap();
+        let pos_a = screen.find("alpha-app").unwrap();
+        let pos_live = screen.find("Build sidebar").unwrap();
+        let pos_saved = screen.find("Fix login").unwrap();
+        let pos_b = screen.find("beta-lib").unwrap();
+        assert!(pos_new < pos_auto);
+        assert!(pos_auto < pos_cust);
+        assert!(pos_cust < pos_proj);
+        assert!(pos_proj < pos_a);
+        assert!(pos_a < pos_live);
+        assert!(pos_live < pos_saved);
+        assert!(pos_saved < pos_b);
+
+        // Verify busy spinner, folder icon, archive & menu buttons, and hitboxes
+        assert!(screen.contains(sidebar::ICON_FOLDER));
+        assert!(screen.contains(sidebar::ICON_ARCHIVE));
+        assert!(screen.contains(sidebar::ICON_MENU));
+        assert!(screen.contains(spinner_char(app.tick)));
+        assert_eq!(app.hits.sidebar_project_add_btns.len(), 2);
+        assert_eq!(app.hits.sidebar_archive_btns.len(), 2);
+        assert_eq!(app.hits.sidebar_menu_btns.len(), 2);
+
+        // Verify Rename & Archive operations
+        app.rename_conversation(
+            ConversationTarget::Live { live_idx: 0 },
+            "Custom Sidebar Title",
+        );
+        assert_eq!(app.live_sessions[0].title, "Custom Sidebar Title");
+        assert!(app.live_sessions[0].custom_title);
+
+        app.archive_conversation(ConversationTarget::Live { live_idx: 0 });
+        assert!(app.live_sessions.is_empty());
+
+        // Verify new modals render cleanly
+        app.open_automations();
+        let auto_screen = render_to_string(&mut app, 120, 34);
+        assert!(auto_screen.contains("Automations"));
+        assert!(auto_screen.contains("Run tests"));
+
+        app.open_conversation_menu(ConversationTarget::Saved {
+            group_idx: 0,
+            session_idx: 0,
+        });
+        let menu_screen = render_to_string(&mut app, 120, 34);
+        assert!(menu_screen.contains("Rename conversation"));
+        assert!(menu_screen.contains("Archive conversation"));
+
+        app.open_rename_conversation(ConversationTarget::Saved {
+            group_idx: 0,
+            session_idx: 0,
+        });
+        let rename_screen = render_to_string(&mut app, 120, 34);
+        assert!(rename_screen.contains("Rename Conversation"));
+
+        // Verify non-existent pinned paths are filtered out by scan_workspace_groups
+        let bogus = PathBuf::from("/tmp/definitely-does-not-exist-agent-tui-999999");
+        let scanned = crate::pi::sessions::scan_workspace_groups(
+            &[bogus, proj_a.clone()],
+            &[],
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(
+            scanned[0].label,
+            proj_a.file_name().unwrap().to_string_lossy()
+        );
+
+        let _ = std::fs::remove_dir_all(&proj_a);
+        let _ = std::fs::remove_dir_all(&proj_b);
     }
 }

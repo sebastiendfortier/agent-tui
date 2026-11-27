@@ -136,6 +136,10 @@ impl Scheduler {
         self.tasks.is_empty()
     }
 
+    pub fn tasks(&self) -> &[ScheduledTask] {
+        &self.tasks
+    }
+
     /// Pop the next single due task at `now` (at most one per tick so prompts don't collide).
     pub fn take_due(&mut self, now: Instant) -> Option<(usize, String, bool)> {
         let idx = self.tasks.iter().position(|t| now >= t.next_run)?;

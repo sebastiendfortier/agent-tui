@@ -50,7 +50,7 @@ cargo install --git https://github.com/sebastiendfortier/agent-tui
 cd /path/to/your/project
 agent-tui                          # auto-detects an installed CLI
 ```
-- The left sidebar starts intentionally clean. Press **`Ctrl+N`** (or click **`+ New Agent`**) to pick a folder, CLI backend, Git branch, optional isolated **Worktree**, model, and mode.
+- The left sidebar starts intentionally clean. Press **`Ctrl+N`** (or click **`+ New Conversation`**) to pick a folder, CLI backend, Git branch, optional isolated **Worktree**, model, and mode.
 - You can also launch a specific backend directly: `agent-tui --backend claude`, `--backend codex`, `--backend cursor`, `--backend opencode`, `--backend agy`, or `--backend pi --model <id>`.
 
 ### Optional Companion Tools (Rich Previews)
