@@ -2,6 +2,20 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.4] - 2026-11-27
+
+### Added
+- **Capability-Driven Agent Selection**: Selecting a CLI backend (`pi`, `agy-cli`, `cursor-agent`, `claude`, `codex`, `opencode`) now dynamically controls and translates all session parameters — available models, permission policies (with native CLI flag/protocol hints), execution modes, thinking/reasoning levels, slash commands, and Command Palette actions.
+- **Live Per-Backend Model Discovery**: Automatically discovers real models from `agy-cli models`, `cursor-agent --list-models`, and `opencode models` in the background on startup (plus Pi RPC and curated defaults for `claude`/`codex`), keeping both `+ New Conversation` and the `ModelPicker` synced to the selected agent.
+- **Permissions Row in `+ New Conversation`**: Choose and preview each agent's supported permission policy (e.g., `--permission-mode bypassPermissions`, `--full-auto`, `--force`, `ACP auto-approve`) directly when launching a session.
+
+### Changed
+- **Always-On Git Worktree Isolation**: Whenever a selected folder is a Git repository, isolated worktree creation is now locked ON for every backend so parallel sessions never collide and the Diffs/Files inspector always tracks the active worktree.
+- **Capability-Synced Live UI & Slash Commands**: Top-bar permission badges, composer thinking pills, `/` autocomplete, and Command Palette entries only display real capabilities supported by the active backend.
+
+### Fixed
+- **Model, Mode & Thinking Forwarding Across All Backends**: `agy-cli acp` now applies the selected model via `session/set_model` on session creation; `cursor-agent` maps `Plan`/`Ask` to `--mode plan`/`--mode ask`; `claude` maps `Plan` to `--permission-mode plan` and thinking to `--effort`; `codex` maps read-only modes to `--sandbox read-only` and thinking to `-c model_reasoning_effort=...`; `opencode` toggles `--thinking` according to thinking state.
+
 ## [0.1.3] - 2026-11-27
 
 ### Added

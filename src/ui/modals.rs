@@ -22,7 +22,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.modal {
         ActiveModal::None => {}
         ActiveModal::NewAgent(form) => {
-            let popup = centered_rect(area, 78, 21);
+            let popup = centered_rect(area, 82, 23);
             app.hits.modal_rect = popup;
             frame.render_widget(Clear, popup);
 
@@ -41,6 +41,9 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
 
+            let caps = form.backend.capabilities();
+            let backend_models = app.models_for_backend(form.backend);
+
             let backend_val = if app.available_backends.len() > 1 {
                 format!(
                     "◀ {} ▶ ({} available)",
@@ -57,42 +60,68 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 .unwrap_or_else(|| "(no git repo)".to_string());
             let wt_val = if form.branches.is_empty() {
                 "(requires git repo)".to_string()
-            } else if form.use_worktree {
-                "◀ ON (isolated git worktree & branch) ▶".to_string()
             } else {
-                let target_path = crate::external::expand_tilde(&form.folder);
-                if app.has_live_session_in(&target_path) {
-                    "◀ OFF (shared dir · parallel session active!) ▶".to_string()
-                } else {
-                    "◀ OFF (shared dir) ▶".to_string()
-                }
+                "🔒 ON (isolated git worktree — always active)".to_string()
             };
-            let model_val = app
-                .models
+            let model_val = backend_models
                 .get(form.model_idx)
-                .map(|m| format!("{} ({})", m.display_name(), m.id))
-                .unwrap_or_else(|| app.config.default_model.clone());
-            let think_val = crate::app::THINKING_LEVELS
-                .get(form.thinking_idx)
-                .copied()
-                .unwrap_or("off")
-                .to_string();
+                .map(|m| {
+                    if m.display_name() == m.id {
+                        format!("◀ {} ▶", m.id)
+                    } else {
+                        format!("◀ {} ({}) ▶", m.display_name(), m.id)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if form.backend == crate::backend::BackendKind::Pi
+                        && !app.config.default_model.is_empty()
+                    {
+                        format!("◀ {} ▶", app.config.default_model)
+                    } else {
+                        "(default)".to_string()
+                    }
+                });
+            let perm_val = if !caps.supports_permissions() {
+                format!("(not supported by {})", form.backend.badge())
+            } else {
+                format!(
+                    "◀ {} · {} ▶",
+                    form.permission_policy.label(),
+                    form.backend.permission_translation(form.permission_policy)
+                )
+            };
+            let think_val = if !caps.supports_thinking() {
+                format!("({})", form.backend.thinking_unavailable_note())
+            } else {
+                let lvl = caps
+                    .thinking_levels
+                    .get(form.thinking_idx)
+                    .copied()
+                    .unwrap_or("off");
+                format!("◀ {} ▶", lvl)
+            };
 
             let rows = [
-                ("CLI", backend_val),
-                ("Folder", form.folder.clone()),
-                ("Branch", format!("◀ {} ▶", branch_val)),
-                ("Worktree", wt_val),
-                ("Model", format!("◀ {} ▶", model_val)),
+                ("CLI", backend_val, true),
+                ("Folder", form.folder.clone(), true),
+                (
+                    "Branch",
+                    format!("◀ {} ▶", branch_val),
+                    !form.branches.is_empty(),
+                ),
+                ("Worktree", wt_val, false),
+                ("Model", model_val, !backend_models.is_empty()),
+                ("Perms", perm_val, caps.supports_permissions()),
                 (
                     "Mode",
                     format!("◀ {} {} ▶", form.mode.icon(), form.mode.label()),
+                    caps.modes.len() > 1,
                 ),
-                ("Thinking", format!("◀ {} ▶", think_val)),
+                ("Thinking", think_val, caps.supports_thinking()),
             ];
 
             let mut lines = vec![Line::from("")];
-            for (i, (label, val)) in rows.iter().enumerate() {
+            for (i, (label, val, editable)) in rows.iter().enumerate() {
                 let row_y = inner.y + lines.len() as u16;
                 app.hits.new_agent_field_rows.push((row_y, i));
                 let is_sel = i == form.field;
@@ -100,6 +129,17 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     Theme::selection_bg()
                 } else {
                     Theme::card_bg()
+                };
+                let val_fg = if !editable {
+                    if i == 3 && !form.branches.is_empty() {
+                        Theme::green()
+                    } else {
+                        Theme::dim()
+                    }
+                } else if is_sel {
+                    Theme::text()
+                } else {
+                    Theme::text_soft()
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -115,13 +155,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     ),
                     Span::styled(
                         truncate_chars(val, inner.width.saturating_sub(16) as usize),
-                        Style::default()
-                            .fg(if is_sel {
-                                Theme::text()
-                            } else {
-                                Theme::text_soft()
-                            })
-                            .bg(bg),
+                        Style::default().fg(val_fg).bg(bg),
                     ),
                 ]));
                 if i == 1 {
@@ -534,12 +568,16 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             frame.render_widget(Paragraph::new(Line::from(act_spans)), chunks[6]);
         }
         ActiveModal::ModelPicker { selected } => {
-            let popup = centered_rect(area, 64, (app.models.len() as u16 + 5).clamp(8, 20));
+            let models = app.models_for_backend(app.backend).to_vec();
+            let popup = centered_rect(area, 68, (models.len() as u16 + 5).clamp(8, 22));
             frame.render_widget(Clear, popup);
 
             let block = Block::default()
                 .title(Span::styled(
-                    " Select Model (Enter to apply, Esc to close) ",
+                    format!(
+                        " Select Model — {} (Enter to apply, Esc to close) ",
+                        app.backend.badge()
+                    ),
                     Style::default()
                         .fg(Theme::accent())
                         .add_modifier(Modifier::BOLD),
@@ -559,15 +597,19 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 .map(|m| m.id.as_str())
                 .unwrap_or("");
 
-            let lines: Vec<Line<'static>> = if app.models.is_empty() {
+            let lines: Vec<Line<'static>> = if models.is_empty() {
                 vec![Line::from(Span::styled(
                     format!("  Loading models from {}…", app.backend.label()),
                     Style::default().fg(Theme::muted()),
                 ))]
             } else {
-                app.models
+                let visible_h = inner.height.max(1) as usize;
+                let scroll = (*selected).saturating_sub(visible_h.saturating_sub(1));
+                models
                     .iter()
                     .enumerate()
+                    .skip(scroll)
+                    .take(visible_h)
                     .map(|(i, m)| {
                         let is_sel = i == *selected;
                         let is_cur = m.id == cur_id;
@@ -588,7 +630,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                                 Style::default().fg(Theme::green()).bg(bg),
                             ),
                             Span::styled(
-                                format!("{:<22}", m.display_name()),
+                                format!("{:<22}", truncate_chars(m.display_name(), 22)),
                                 Style::default()
                                     .fg(Theme::text())
                                     .bg(bg)
@@ -632,7 +674,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             frame.render_widget(block, popup);
 
             let q = query.to_lowercase();
-            let filtered: Vec<_> = App::palette_entries()
+            let filtered: Vec<_> = App::palette_entries_for_backend(app.backend)
                 .into_iter()
                 .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
                 .collect();

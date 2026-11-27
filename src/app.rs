@@ -1,4 +1,4 @@
-use crate::backend::{detect_available_backends, BackendKind};
+use crate::backend::{default_models_for_backend, detect_available_backends, BackendKind};
 use crate::config::{scan_customizations, AppConfig, CustomizationsSnapshot, PermissionPolicy};
 use crate::external::{detect_tools, list_git_branches, AvailableTools};
 use crate::git::{
@@ -17,6 +17,7 @@ use chrono::Utc;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -36,6 +37,7 @@ pub enum AgentMode {
 }
 
 impl AgentMode {
+    #[allow(dead_code)]
     pub fn next(self) -> Self {
         match self {
             Self::Agent => Self::Plan,
@@ -105,10 +107,34 @@ pub struct NewAgentForm {
     pub branch_idx: usize,
     pub use_worktree: bool,
     pub model_idx: usize,
+    pub permission_policy: PermissionPolicy,
     pub mode: AgentMode,
     pub thinking_idx: usize,
-    /// 0=Backend, 1=Folder, 2=Branch, 3=Worktree, 4=Model, 5=Mode, 6=Thinking
+    /// 0=Backend, 1=Folder, 2=Branch, 3=Worktree (locked ON in git repo),
+    /// 4=Model, 5=Permissions, 6=Mode, 7=Thinking
     pub field: usize,
+}
+
+impl NewAgentForm {
+    pub const FIELD_COUNT: usize = 8;
+
+    /// Re-sync model, permission, mode, thinking, and worktree selections to `self.backend`'s
+    /// real capabilities whenever the selected CLI or folder changes.
+    pub fn sync_to_backend(&mut self, models: &[ModelInfo]) {
+        let caps = self.backend.capabilities();
+        self.use_worktree = !self.branches.is_empty();
+        if models.is_empty() || self.model_idx >= models.len() {
+            self.model_idx = 0;
+        }
+        self.permission_policy = caps.clamp_permission(self.permission_policy);
+        self.mode = caps.clamp_mode(self.mode);
+        if caps.thinking_levels.is_empty() || self.thinking_idx >= caps.thinking_levels.len() {
+            self.thinking_idx = caps
+                .clamp_thinking("medium")
+                .and_then(|lvl| caps.thinking_levels.iter().position(|&t| t == lvl))
+                .unwrap_or(0);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,13 +518,16 @@ pub enum PendingAction {
         model_id: String,
     },
     SetThinking(String),
+    SetMode(AgentMode),
     NewSession,
     StartNewAgent {
         backend: BackendKind,
         cwd: PathBuf,
         branch: Option<String>,
+        #[allow(dead_code)]
         use_worktree: bool,
         model_id: Option<String>,
+        permission_policy: PermissionPolicy,
         mode: AgentMode,
         thinking: String,
     },
@@ -555,6 +584,7 @@ pub struct App {
     pub next_session_seq: usize,
     pub pi_state: PiState,
     pub models: Vec<ModelInfo>,
+    pub models_by_backend: BTreeMap<BackendKind, Vec<ModelInfo>>,
     pub pi_commands: Vec<PiCommandInfo>,
     pub agent_mode: AgentMode,
     pub permission_policy: PermissionPolicy,
@@ -612,6 +642,7 @@ pub struct App {
     pub pending_actions: Vec<PendingAction>,
 }
 
+#[allow(dead_code)]
 pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high"];
 
 impl App {
@@ -627,6 +658,19 @@ impl App {
         let git = collect_git_snapshot(&cwd);
         let workspace_files = scan_workspace_files(&cwd, 500);
         let customizations = scan_customizations(&cwd);
+
+        let mut models_by_backend = BTreeMap::new();
+        for kind in BackendKind::ALL {
+            models_by_backend.insert(kind, default_models_for_backend(kind));
+        }
+        let initial_models = models_by_backend
+            .get(&config.default_backend)
+            .cloned()
+            .unwrap_or_default();
+        let initial_policy = config
+            .default_backend
+            .capabilities()
+            .clamp_permission(config.permission_policy);
 
         let mut app = Self {
             cwd,
@@ -652,10 +696,11 @@ impl App {
             live_sessions: Vec::new(),
             next_session_seq: 2,
             pi_state: PiState::default(),
-            models: Vec::new(),
+            models: initial_models,
+            models_by_backend,
             pi_commands: Vec::new(),
             agent_mode: AgentMode::Agent,
-            permission_policy: config.permission_policy,
+            permission_policy: initial_policy,
             scheduler: Scheduler::default(),
             is_streaming: false,
             is_compacting: false,
@@ -770,6 +815,63 @@ impl App {
         }
     }
 
+    pub fn models_for_backend(&self, kind: BackendKind) -> &[ModelInfo] {
+        if let Some(list) = self.models_by_backend.get(&kind) {
+            if !list.is_empty() {
+                return list.as_slice();
+            }
+        }
+        if kind == self.backend {
+            &self.models
+        } else {
+            &[]
+        }
+    }
+
+    pub fn set_backend_models(&mut self, kind: BackendKind, models: Vec<ModelInfo>) {
+        if models.is_empty() {
+            return;
+        }
+        self.models_by_backend.insert(kind, models.clone());
+        if self.backend == kind {
+            self.models = models.clone();
+        }
+        if let ActiveModal::NewAgent(ref mut form) = self.modal {
+            if form.backend == kind {
+                form.sync_to_backend(&models);
+            }
+        }
+    }
+
+    /// Synchronize active session UI state (models, permission policy, mode, thinking, commands)
+    /// to `self.backend`'s real capabilities.
+    pub fn sync_active_backend_capabilities(&mut self) {
+        let caps = self.backend.capabilities();
+        self.permission_policy = caps.clamp_permission(self.permission_policy);
+        self.agent_mode = caps.clamp_mode(self.agent_mode);
+        if let Some(lvl) = caps.clamp_thinking(&self.pi_state.thinking_level) {
+            self.pi_state.thinking_level = lvl.to_string();
+        } else {
+            self.pi_state.thinking_level.clear();
+        }
+        if let Some(list) = self.models_by_backend.get(&self.backend) {
+            if !list.is_empty() {
+                self.models = list.clone();
+            }
+        }
+        if !caps.supports_pi_commands {
+            self.pi_commands.clear();
+        }
+    }
+
+    pub fn cycle_mode(&mut self) {
+        let caps = self.backend.capabilities();
+        let next = caps.next_mode(self.agent_mode, true);
+        self.agent_mode = next;
+        self.pending_actions.push(PendingAction::SetMode(next));
+        self.toast(format!("Mode: {}", next.label()));
+    }
+
     pub fn open_new_agent_modal(&mut self) {
         self.open_new_agent_modal_in(None);
     }
@@ -790,22 +892,6 @@ impl App {
             ""
         };
         let branch_idx = branches.iter().position(|b| b == cur_branch).unwrap_or(0);
-        let cur_model = self
-            .pi_state
-            .model
-            .as_ref()
-            .map(|m| m.id.as_str())
-            .unwrap_or(&self.config.default_model);
-        let model_idx = self
-            .models
-            .iter()
-            .position(|m| m.id == cur_model)
-            .unwrap_or(0);
-        let cur_think = self.current_thinking_label();
-        let thinking_idx = THINKING_LEVELS
-            .iter()
-            .position(|&t| t == cur_think)
-            .unwrap_or(0);
 
         let initial_backend = if self.available_backends.contains(&self.backend) {
             self.backend
@@ -815,18 +901,40 @@ impl App {
                 .copied()
                 .unwrap_or(BackendKind::Pi)
         };
-        let use_worktree = !branches.is_empty() && self.config.auto_worktree;
-        self.modal = ActiveModal::NewAgent(NewAgentForm {
+        let caps = initial_backend.capabilities();
+        let backend_models = self.models_for_backend(initial_backend);
+        let cur_model = self
+            .pi_state
+            .model
+            .as_ref()
+            .map(|m| m.id.as_str())
+            .unwrap_or(&self.config.default_model);
+        let model_idx = backend_models
+            .iter()
+            .position(|m| m.id == cur_model)
+            .unwrap_or(0);
+        let cur_think = self.current_thinking_label();
+        let thinking_idx = caps
+            .clamp_thinking(cur_think)
+            .and_then(|lvl| caps.thinking_levels.iter().position(|&t| t == lvl))
+            .unwrap_or(0);
+
+        // Worktree is always ON in git repos regardless of backend
+        let use_worktree = !branches.is_empty();
+        let mut form = NewAgentForm {
             backend: initial_backend,
             folder,
             branches,
             branch_idx,
             use_worktree,
             model_idx,
-            mode: self.agent_mode,
+            permission_policy: caps.clamp_permission(self.permission_policy),
+            mode: caps.clamp_mode(self.agent_mode),
             thinking_idx,
             field: 1, // focus Folder by default so user can type/browse immediately
-        });
+        };
+        form.sync_to_backend(backend_models);
+        self.modal = ActiveModal::NewAgent(form);
     }
 
     pub fn open_automations(&mut self) {
@@ -1021,6 +1129,7 @@ impl App {
         )
     }
 
+    #[allow(dead_code)]
     pub fn has_live_session_in(&self, dir: &PathBuf) -> bool {
         let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
         self.live_sessions.iter().any(|s| s.cwd == canon)
@@ -1710,7 +1819,11 @@ impl App {
                 self.pi_state = state;
             }
             RpcEvent::Models(models) => {
-                self.models = models;
+                self.models_by_backend
+                    .insert(BackendKind::Pi, models.clone());
+                if self.backend == BackendKind::Pi {
+                    self.models = models;
+                }
             }
             RpcEvent::Commands(cmds) => {
                 self.pi_commands = cmds;
@@ -1965,7 +2078,13 @@ impl App {
                     return;
                 }
                 "think" | "thinking" => {
-                    if arg.is_empty() {
+                    if !self.backend.capabilities().supports_thinking() {
+                        self.toast(format!(
+                            "{}: thinking is {}",
+                            self.backend.badge(),
+                            self.backend.thinking_unavailable_note()
+                        ));
+                    } else if arg.is_empty() {
                         self.cycle_thinking();
                     } else {
                         self.set_thinking(arg);
@@ -1973,8 +2092,15 @@ impl App {
                     return;
                 }
                 "compact" => {
-                    self.pending_actions.push(PendingAction::Compact);
-                    self.toast("Compacting session…");
+                    if !self.backend.capabilities().supports_compact {
+                        self.toast(format!(
+                            "{} does not support /compact",
+                            self.backend.label()
+                        ));
+                    } else {
+                        self.pending_actions.push(PendingAction::Compact);
+                        self.toast("Compacting session…");
+                    }
                     return;
                 }
                 "sidebar" => {
@@ -2033,12 +2159,27 @@ impl App {
                     return;
                 }
                 "perm" | "permissions" | "policy" => {
-                    if arg.is_empty() {
+                    let caps = self.backend.capabilities();
+                    if !caps.supports_permissions() {
+                        self.toast(format!(
+                            "{} does not support permission policies",
+                            self.backend.label()
+                        ));
+                    } else if arg.is_empty() {
                         self.cycle_permission_policy();
                     } else if let Some(pol) = PermissionPolicy::parse_name(arg) {
                         self.set_permission_policy(pol);
                     } else {
-                        self.toast("Usage: /perm [turbo | ask | readonly]");
+                        let allowed: Vec<&str> = caps
+                            .permissions
+                            .iter()
+                            .map(|p| match p {
+                                PermissionPolicy::FullAuto => "turbo",
+                                PermissionPolicy::Ask => "ask",
+                                PermissionPolicy::ReadOnly => "readonly",
+                            })
+                            .collect();
+                        self.toast(format!("Usage: /perm [{}]", allowed.join(" | ")));
                     }
                     return;
                 }
@@ -2229,13 +2370,22 @@ impl App {
     }
 
     pub fn open_model_picker(&mut self) {
+        if let Some(list) = self.models_by_backend.get(&self.backend) {
+            if !list.is_empty() && self.models.is_empty() {
+                self.models = list.clone();
+            }
+        }
         let cur_id = self
             .pi_state
             .model
             .as_ref()
             .map(|m| m.id.as_str())
             .unwrap_or("");
-        let idx = self.models.iter().position(|m| m.id == cur_id).unwrap_or(0);
+        let idx = self
+            .models_for_backend(self.backend)
+            .iter()
+            .position(|m| m.id == cur_id)
+            .unwrap_or(0);
         self.modal = ActiveModal::ModelPicker { selected: idx };
     }
 
@@ -2346,15 +2496,43 @@ impl App {
     }
 
     pub fn set_permission_policy(&mut self, policy: PermissionPolicy) {
+        let caps = self.backend.capabilities();
+        if !caps.supports_permissions() {
+            self.toast(format!(
+                "{} does not support permission policies",
+                self.backend.label()
+            ));
+            return;
+        }
+        if !caps.supports_permission(policy) {
+            let allowed: Vec<&str> = caps.permissions.iter().map(|p| p.label()).collect();
+            self.toast(format!(
+                "{} supports: {}",
+                self.backend.badge(),
+                allowed.join(", ")
+            ));
+            return;
+        }
         self.permission_policy = policy;
         self.pending_actions
             .push(PendingAction::SetPermissionPolicy(policy));
-        self.toast(format!("Permission policy: {}", policy.label()));
+        self.toast(format!(
+            "Permission policy: {} ({})",
+            policy.label(),
+            self.backend.permission_translation(policy)
+        ));
     }
 
     pub fn cycle_permission_policy(&mut self) {
-        let next = self.permission_policy.next();
-        self.set_permission_policy(next);
+        let caps = self.backend.capabilities();
+        if let Some(next) = caps.next_permission(self.permission_policy, true) {
+            self.set_permission_policy(next);
+        } else {
+            self.toast(format!(
+                "{} does not support permission policies",
+                self.backend.label()
+            ));
+        }
     }
 
     pub fn handle_schedule_command(&mut self, arg: &str) {
@@ -2483,17 +2661,45 @@ impl App {
     }
 
     pub fn cycle_thinking(&mut self) {
-        let cur = self.current_thinking_label();
-        let idx = THINKING_LEVELS.iter().position(|&l| l == cur).unwrap_or(0);
-        let next = THINKING_LEVELS[(idx + 1) % THINKING_LEVELS.len()];
-        self.set_thinking(next);
+        let caps = self.backend.capabilities();
+        let cur = self.current_thinking_label().to_string();
+        if let Some(next) = caps.next_thinking(&cur, true) {
+            self.set_thinking(next);
+        } else {
+            self.toast(format!(
+                "{}: thinking is {}",
+                self.backend.badge(),
+                self.backend.thinking_unavailable_note()
+            ));
+        }
     }
 
     pub fn set_thinking(&mut self, level: &str) {
-        self.pi_state.thinking_level = level.to_string();
+        let caps = self.backend.capabilities();
+        if !caps.supports_thinking() {
+            self.toast(format!(
+                "{}: thinking is {}",
+                self.backend.badge(),
+                self.backend.thinking_unavailable_note()
+            ));
+            return;
+        }
+        let Some(&valid) = caps
+            .thinking_levels
+            .iter()
+            .find(|&&l| l.eq_ignore_ascii_case(level))
+        else {
+            self.toast(format!(
+                "{} thinking levels: {}",
+                self.backend.badge(),
+                caps.thinking_levels.join(" | ")
+            ));
+            return;
+        };
+        self.pi_state.thinking_level = valid.to_string();
         self.pending_actions
-            .push(PendingAction::SetThinking(level.to_string()));
-        self.toast(format!("Thinking: {level}"));
+            .push(PendingAction::SetThinking(valid.to_string()));
+        self.toast(format!("Thinking: {valid}"));
     }
 
     pub fn toggle_all_thinking(&mut self) {
@@ -2601,14 +2807,21 @@ impl App {
         if let Some(rest) = before.strip_prefix('/') {
             if !rest.contains(' ') && !rest.contains('\n') {
                 let q = rest.to_lowercase();
+                let caps = self.backend.capabilities();
                 let mut builtins = vec![
                     ("/new".to_string(), "Start a new agent session".to_string()),
                     ("/model".to_string(), "Switch LLM model".to_string()),
-                    (
+                ];
+                if caps.supports_thinking() {
+                    builtins.push((
                         "/think".to_string(),
-                        "Cycle or set reasoning effort".to_string(),
-                    ),
-                    ("/compact".to_string(), "Compact context window".to_string()),
+                        format!("Reasoning effort ({})", caps.thinking_levels.join(" / ")),
+                    ));
+                }
+                if caps.supports_compact {
+                    builtins.push(("/compact".to_string(), "Compact context window".to_string()));
+                }
+                builtins.extend([
                     (
                         "/diff".to_string(),
                         "Toggle git diff review pane".to_string(),
@@ -2644,10 +2857,23 @@ impl App {
                         "/wt ".to_string(),
                         "Manage git worktrees (list / clean)".to_string(),
                     ),
-                    (
+                ]);
+                if caps.supports_permissions() {
+                    let allowed: Vec<&str> = caps
+                        .permissions
+                        .iter()
+                        .map(|p| match p {
+                            PermissionPolicy::FullAuto => "turbo",
+                            PermissionPolicy::Ask => "ask",
+                            PermissionPolicy::ReadOnly => "readonly",
+                        })
+                        .collect();
+                    builtins.push((
                         "/perm ".to_string(),
-                        "Set permission policy (turbo / ask / readonly)".to_string(),
-                    ),
+                        format!("Set permission policy ({})", allowed.join(" / ")),
+                    ));
+                }
+                builtins.extend([
                     (
                         "/schedule ".to_string(),
                         "Schedule a prompt ([every] 15m <prompt> | list | clear)".to_string(),
@@ -2655,9 +2881,11 @@ impl App {
                     ("/abort".to_string(), "Stop running agent".to_string()),
                     ("/help".to_string(), "Show keyboard shortcuts".to_string()),
                     ("/quit".to_string(), "Exit agent-tui".to_string()),
-                ];
-                for c in &self.pi_commands {
-                    builtins.push((format!("/{}", c.name), c.description.clone()));
+                ]);
+                if caps.supports_pi_commands {
+                    for c in &self.pi_commands {
+                        builtins.push((format!("/{}", c.name), c.description.clone()));
+                    }
                 }
                 self.completion_items = builtins
                     .into_iter()
@@ -2715,12 +2943,26 @@ impl App {
         true
     }
 
+    #[allow(dead_code)]
     pub fn palette_entries() -> Vec<(&'static str, &'static str, &'static str)> {
-        vec![
+        Self::palette_entries_for_backend(BackendKind::Pi)
+    }
+
+    pub fn palette_entries_for_backend(
+        kind: BackendKind,
+    ) -> Vec<(&'static str, &'static str, &'static str)> {
+        let caps = kind.capabilities();
+        let mut entries = vec![
             ("new", "New Agent Session", "Ctrl+N"),
             ("model", "Switch Model", "Alt+M / F4"),
-            ("think", "Cycle Thinking Level", "Ctrl+T"),
-            ("mode", "Cycle Mode (Agent / Plan / Ask)", "Shift+Tab"),
+        ];
+        if caps.supports_thinking() {
+            entries.push(("think", "Cycle Thinking Level", "Ctrl+T"));
+        }
+        if caps.modes.len() > 1 {
+            entries.push(("mode", "Cycle Mode (Agent / Plan / Ask)", "Shift+Tab"));
+        }
+        entries.extend([
             ("sidebar", "Toggle Sessions Sidebar", "Alt+B / Ctrl+B"),
             ("inspector", "Toggle Diff / Files Inspector", "Ctrl+R"),
             ("fzf", "Fuzzy Find @file (fzf + bat)", "Ctrl+F"),
@@ -2734,11 +2976,11 @@ impl App {
                 "Git: Remove Active Session Worktree",
                 "/wt clean",
             ),
-            (
-                "perm",
-                "Cycle Permission Policy (Turbo / Ask / RO)",
-                "/perm",
-            ),
+        ]);
+        if caps.supports_permissions() {
+            entries.push(("perm", "Cycle Permission Policy", "/perm"));
+        }
+        entries.extend([
             ("sched_list", "List Scheduled Tasks", "/schedule list"),
             (
                 "customize",
@@ -2748,11 +2990,16 @@ impl App {
             ("theme", "Cycle Color Theme", "/theme"),
             ("toggle_think", "Expand/Collapse All Thinking Blocks", "F2"),
             ("toggle_tools", "Expand/Collapse All Tool Cards", "F3"),
-            ("compact", "Compact Conversation Context", "/compact"),
+        ]);
+        if caps.supports_compact {
+            entries.push(("compact", "Compact Conversation Context", "/compact"));
+        }
+        entries.extend([
             ("refresh", "Refresh Git Diff & Sessions", "F5"),
             ("help", "Keyboard & Mouse Shortcuts", "F1"),
             ("quit", "Quit agent-tui", "Ctrl+Q"),
-        ]
+        ]);
+        entries
     }
 
     pub fn execute_palette_action(&mut self, id: &str) {
@@ -2761,10 +3008,7 @@ impl App {
             "new" => self.start_new_session(),
             "model" => self.open_model_picker(),
             "think" => self.cycle_thinking(),
-            "mode" => {
-                self.agent_mode = self.agent_mode.next();
-                self.toast(format!("Mode: {}", self.agent_mode.label()));
-            }
+            "mode" => self.cycle_mode(),
             "sidebar" => self.show_sidebar = !self.show_sidebar,
             "inspector" => {
                 self.show_inspector = !self.show_inspector;
@@ -3301,6 +3545,9 @@ mod tests {
     #[test]
     fn permissions_notifications_and_scheduler_integration() {
         let mut app = test_app();
+        // Pi does not support permission policies; switching to Agy enables FullAuto/Ask/ReadOnly
+        app.backend = BackendKind::Agy;
+        app.sync_active_backend_capabilities();
         // Default permission policy is Turbo (FullAuto)
         assert_eq!(app.permission_policy, PermissionPolicy::FullAuto);
 
@@ -3316,6 +3563,13 @@ mod tests {
         app.input = "/turbo".into();
         app.submit_composer();
         assert_eq!(app.permission_policy, PermissionPolicy::FullAuto);
+
+        // Switching to Cursor clamps unsupported ReadOnly policy back to FullAuto
+        app.backend = BackendKind::Cursor;
+        app.permission_policy = PermissionPolicy::ReadOnly;
+        app.sync_active_backend_capabilities();
+        assert_eq!(app.permission_policy, PermissionPolicy::FullAuto);
+        app.backend = BackendKind::Agy;
 
         // PermissionRequest opens PermissionPrompt modal
         app.handle_rpc_event(RpcEvent::PermissionRequest {
@@ -3510,5 +3764,77 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&proj);
         let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn slash_commands_palette_and_new_agent_form_sync_to_backend_capabilities() {
+        let mut app = test_app();
+
+        // Pi: /compact and /think are offered; /perm is NOT offered
+        app.backend = BackendKind::Pi;
+        app.sync_active_backend_capabilities();
+        app.input = "/".into();
+        app.cursor = 1;
+        app.update_completions();
+        let pi_cmds: Vec<String> = app
+            .completion_items
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect();
+        assert!(pi_cmds.iter().any(|c| c == "/compact"));
+        assert!(pi_cmds.iter().any(|c| c == "/think"));
+
+        let pi_pal: Vec<&str> = App::palette_entries_for_backend(BackendKind::Pi)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert!(pi_pal.contains(&"compact"));
+        assert!(pi_pal.contains(&"think"));
+        assert!(!pi_pal.contains(&"perm"));
+
+        // Agy: /perm is offered; /compact and /think are NOT offered
+        app.backend = BackendKind::Agy;
+        app.sync_active_backend_capabilities();
+        app.input = "/comp".into();
+        app.cursor = 5;
+        app.update_completions();
+        assert!(app.completion_items.is_empty());
+
+        app.input = "/perm".into();
+        app.cursor = 5;
+        app.update_completions();
+        assert!(app.completion_items.iter().any(|(c, _)| c == "/perm "));
+
+        let agy_pal: Vec<&str> = App::palette_entries_for_backend(BackendKind::Agy)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert!(agy_pal.contains(&"perm"));
+        assert!(!agy_pal.contains(&"compact"));
+        assert!(!agy_pal.contains(&"think"));
+
+        // NewAgentForm syncs parameters when switching backend & keeps worktree locked ON in git repos
+        let mut form = NewAgentForm {
+            backend: BackendKind::Agy,
+            folder: "/tmp/repo".into(),
+            branches: vec!["main".into()],
+            branch_idx: 0,
+            use_worktree: false,
+            model_idx: 99,
+            permission_policy: PermissionPolicy::ReadOnly,
+            mode: AgentMode::Plan,
+            thinking_idx: 4,
+            field: 0,
+        };
+        form.backend = BackendKind::Cursor;
+        let cur_models = app.models_for_backend(BackendKind::Cursor).to_vec();
+        form.sync_to_backend(&cur_models);
+        assert!(form.use_worktree, "worktree must always be ON in git repos");
+        assert_eq!(form.model_idx, 0);
+        assert_eq!(
+            form.permission_policy,
+            PermissionPolicy::FullAuto,
+            "Cursor does not support ReadOnly, must clamp to FullAuto"
+        );
     }
 }

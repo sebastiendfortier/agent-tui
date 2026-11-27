@@ -1,3 +1,4 @@
+use crate::app::AgentMode;
 use crate::config::PermissionPolicy;
 use crate::pi::rpc::{find_pi_binary, is_shell_env_noise, ModelInfo, PiClient, PiState, RpcEvent};
 use anyhow::{Context, Result};
@@ -11,7 +12,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Mutex};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
     #[default]
@@ -21,6 +24,130 @@ pub enum BackendKind {
     Cursor,
     Claude,
     Codex,
+}
+
+/// Real capabilities exposed by a specific CLI backend.
+/// Used to drive the New Conversation modal, live composer/top-bar pills,
+/// slash command completions, command palette, and CLI flag translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    pub permissions: &'static [PermissionPolicy],
+    pub modes: &'static [AgentMode],
+    pub thinking_levels: &'static [&'static str],
+    pub supports_compact: bool,
+    pub supports_steer: bool,
+    pub supports_session_rename: bool,
+    pub supports_pi_commands: bool,
+    /// Worktree isolation is always enabled in git repos regardless of backend.
+    pub worktree_always_on: bool,
+}
+
+impl BackendCapabilities {
+    pub fn supports_permissions(&self) -> bool {
+        !self.permissions.is_empty()
+    }
+
+    pub fn supports_permission(&self, policy: PermissionPolicy) -> bool {
+        self.permissions.contains(&policy)
+    }
+
+    pub fn clamp_permission(&self, policy: PermissionPolicy) -> PermissionPolicy {
+        if self.permissions.contains(&policy) {
+            policy
+        } else {
+            self.permissions
+                .first()
+                .copied()
+                .unwrap_or(PermissionPolicy::FullAuto)
+        }
+    }
+
+    pub fn next_permission(
+        &self,
+        current: PermissionPolicy,
+        forward: bool,
+    ) -> Option<PermissionPolicy> {
+        if self.permissions.is_empty() {
+            return None;
+        }
+        let idx = self
+            .permissions
+            .iter()
+            .position(|&p| p == current)
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % self.permissions.len()
+        } else if idx == 0 {
+            self.permissions.len() - 1
+        } else {
+            idx - 1
+        };
+        Some(self.permissions[next])
+    }
+
+    pub fn supports_thinking(&self) -> bool {
+        !self.thinking_levels.is_empty()
+    }
+
+    pub fn clamp_thinking(&self, level: &str) -> Option<&'static str> {
+        if self.thinking_levels.is_empty() {
+            return None;
+        }
+        self.thinking_levels
+            .iter()
+            .copied()
+            .find(|&l| l.eq_ignore_ascii_case(level))
+            .or_else(|| {
+                // Default to "medium" if available, otherwise first supported level
+                self.thinking_levels
+                    .iter()
+                    .copied()
+                    .find(|&l| l == "medium" || l == "on")
+                    .or_else(|| self.thinking_levels.first().copied())
+            })
+    }
+
+    pub fn next_thinking(&self, current: &str, forward: bool) -> Option<&'static str> {
+        if self.thinking_levels.is_empty() {
+            return None;
+        }
+        let idx = self
+            .thinking_levels
+            .iter()
+            .position(|&l| l.eq_ignore_ascii_case(current))
+            .unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % self.thinking_levels.len()
+        } else if idx == 0 {
+            self.thinking_levels.len() - 1
+        } else {
+            idx - 1
+        };
+        Some(self.thinking_levels[next])
+    }
+
+    pub fn clamp_mode(&self, mode: AgentMode) -> AgentMode {
+        if self.modes.contains(&mode) {
+            mode
+        } else {
+            self.modes.first().copied().unwrap_or(AgentMode::Agent)
+        }
+    }
+
+    pub fn next_mode(&self, current: AgentMode, forward: bool) -> AgentMode {
+        if self.modes.is_empty() {
+            return current;
+        }
+        let idx = self.modes.iter().position(|&m| m == current).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % self.modes.len()
+        } else if idx == 0 {
+            self.modes.len() - 1
+        } else {
+            idx - 1
+        };
+        self.modes[next]
+    }
 }
 
 impl BackendKind {
@@ -64,6 +191,329 @@ impl BackendKind {
             "claude" | "claude-code" | "cld" => Some(Self::Claude),
             "codex" | "cdx" => Some(Self::Codex),
             _ => None,
+        }
+    }
+
+    pub fn capabilities(self) -> BackendCapabilities {
+        const ALL_PERMS: &[PermissionPolicy] = &[
+            PermissionPolicy::FullAuto,
+            PermissionPolicy::Ask,
+            PermissionPolicy::ReadOnly,
+        ];
+        const AUTO_ASK_PERMS: &[PermissionPolicy] =
+            &[PermissionPolicy::FullAuto, PermissionPolicy::Ask];
+        const ALL_MODES: &[AgentMode] = &[AgentMode::Agent, AgentMode::Plan, AgentMode::Ask];
+        const PI_THINKING: &[&str] = &["off", "minimal", "low", "medium", "high"];
+        const CLAUDE_THINKING: &[&str] = &["off", "low", "medium", "high"];
+        const CODEX_THINKING: &[&str] = &["low", "medium", "high", "xhigh"];
+        const OPENCODE_THINKING: &[&str] = &["off", "on"];
+
+        match self {
+            Self::Pi => BackendCapabilities {
+                permissions: &[],
+                modes: ALL_MODES,
+                thinking_levels: PI_THINKING,
+                supports_compact: true,
+                supports_steer: true,
+                supports_session_rename: true,
+                supports_pi_commands: true,
+                worktree_always_on: true,
+            },
+            Self::Agy => BackendCapabilities {
+                permissions: ALL_PERMS,
+                modes: ALL_MODES,
+                // Effort is encoded directly in `agy-cli models` IDs (e.g. gemini-4-neon-high)
+                thinking_levels: &[],
+                supports_compact: false,
+                supports_steer: false,
+                supports_session_rename: false,
+                supports_pi_commands: false,
+                worktree_always_on: true,
+            },
+            Self::Cursor => BackendCapabilities {
+                permissions: AUTO_ASK_PERMS,
+                modes: ALL_MODES,
+                // Effort/thinking is encoded in `cursor-agent --list-models` IDs
+                thinking_levels: &[],
+                supports_compact: false,
+                supports_steer: false,
+                supports_session_rename: false,
+                supports_pi_commands: false,
+                worktree_always_on: true,
+            },
+            Self::Claude => BackendCapabilities {
+                permissions: ALL_PERMS,
+                modes: ALL_MODES,
+                thinking_levels: CLAUDE_THINKING,
+                supports_compact: false,
+                supports_steer: false,
+                supports_session_rename: false,
+                supports_pi_commands: false,
+                worktree_always_on: true,
+            },
+            Self::Codex => BackendCapabilities {
+                permissions: ALL_PERMS,
+                modes: ALL_MODES,
+                thinking_levels: CODEX_THINKING,
+                supports_compact: false,
+                supports_steer: false,
+                supports_session_rename: false,
+                supports_pi_commands: false,
+                worktree_always_on: true,
+            },
+            Self::OpenCode => BackendCapabilities {
+                permissions: AUTO_ASK_PERMS,
+                modes: ALL_MODES,
+                thinking_levels: OPENCODE_THINKING,
+                supports_compact: false,
+                supports_steer: false,
+                supports_session_rename: false,
+                supports_pi_commands: false,
+                worktree_always_on: true,
+            },
+        }
+    }
+
+    /// Human-readable translation of how `policy` is enforced by this backend.
+    pub fn permission_translation(self, policy: PermissionPolicy) -> &'static str {
+        match (self, policy) {
+            (Self::Agy, PermissionPolicy::FullAuto) => "ACP auto-approve",
+            (Self::Agy, PermissionPolicy::Ask) => "ACP confirm prompt",
+            (Self::Agy, PermissionPolicy::ReadOnly) => "ACP deny tools",
+            (Self::Cursor, PermissionPolicy::FullAuto) => "--force",
+            (Self::Cursor, PermissionPolicy::Ask) => "default",
+            (Self::Claude, PermissionPolicy::FullAuto) => "--permission-mode bypassPermissions",
+            (Self::Claude, PermissionPolicy::Ask) => "--permission-mode default",
+            (Self::Claude, PermissionPolicy::ReadOnly) => "--permission-mode plan",
+            (Self::Codex, PermissionPolicy::FullAuto) => "--full-auto",
+            (Self::Codex, PermissionPolicy::Ask) => "default",
+            (Self::Codex, PermissionPolicy::ReadOnly) => "--sandbox read-only",
+            (Self::OpenCode, PermissionPolicy::FullAuto) => "--auto",
+            (Self::OpenCode, PermissionPolicy::Ask) => "default",
+            _ => "not supported",
+        }
+    }
+
+    /// Short explanation shown when a backend encodes thinking in model IDs rather than a separate knob.
+    pub fn thinking_unavailable_note(self) -> &'static str {
+        match self {
+            Self::Agy | Self::Cursor => "set via model selection",
+            _ => "not supported",
+        }
+    }
+}
+
+/// Curated fallback models for a backend when live CLI discovery is unavailable or not yet loaded.
+pub fn default_models_for_backend(kind: BackendKind) -> Vec<ModelInfo> {
+    let mk = |id: &str, name: &str, provider: &str, reasoning: bool| ModelInfo {
+        id: id.to_string(),
+        name: name.to_string(),
+        provider: provider.to_string(),
+        reasoning,
+        context_window: 0,
+        max_tokens: 0,
+    };
+    match kind {
+        BackendKind::Pi => Vec::new(),
+        BackendKind::Agy => vec![mk("agy-default", "Antigravity Default", "agy", true)],
+        BackendKind::Cursor => vec![mk("auto", "Auto (default)", "cursor", true)],
+        BackendKind::Claude => vec![
+            mk("default", "Claude Default", "claude", true),
+            mk("sonnet", "Claude Sonnet", "claude", true),
+            mk("opus", "Claude Opus", "claude", true),
+            mk("haiku", "Claude Haiku", "claude", false),
+        ],
+        BackendKind::Codex => vec![
+            mk("default", "Codex Default", "codex", true),
+            mk("gpt-5.3-codex", "GPT-5.3 Codex", "codex", true),
+            mk("gpt-5.2-codex", "GPT-5.2 Codex", "codex", true),
+            mk("o3", "OpenAI o3", "codex", true),
+            mk("o4-mini", "OpenAI o4-mini", "codex", true),
+        ],
+        BackendKind::OpenCode => vec![mk("default", "OpenCode Default", "opencode", true)],
+    }
+}
+
+fn strip_ansi_and_zw(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Parse stdout of `agy-cli models` (`<id>\t<Display Name>` lines).
+pub fn parse_agy_models_output(raw: &str) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let clean = strip_ansi_and_zw(line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty()
+            || is_shell_env_noise(trimmed)
+            || trimmed.starts_with("Fetching ")
+            || trimmed.starts_with("Available ")
+        {
+            continue;
+        }
+        if let Some((id, name)) = trimmed.split_once('\t') {
+            let id = id.trim();
+            let name = name.trim();
+            if !id.is_empty() && !id.contains(' ') {
+                let low = id.to_lowercase();
+                let reasoning = low.contains("high")
+                    || low.contains("medium")
+                    || low.contains("low")
+                    || low.contains("think")
+                    || low.contains("neon")
+                    || low.contains("opus")
+                    || low.contains("sonnet");
+                out.push(ModelInfo {
+                    id: id.to_string(),
+                    name: if name.is_empty() {
+                        id.to_string()
+                    } else {
+                        name.to_string()
+                    },
+                    provider: "agy".to_string(),
+                    reasoning,
+                    context_window: 0,
+                    max_tokens: 0,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Parse stdout of `cursor-agent --list-models` (`<id> - <Display Name>` lines).
+pub fn parse_cursor_models_output(raw: &str) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let clean = strip_ansi_and_zw(line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty()
+            || is_shell_env_noise(trimmed)
+            || trimmed.starts_with("Available ")
+            || trimmed.starts_with("Loading ")
+        {
+            continue;
+        }
+        if let Some((id, name)) = trimmed.split_once(" - ") {
+            let id = id.trim();
+            let name = name.trim();
+            if !id.is_empty() && !id.contains(' ') {
+                let low = id.to_lowercase();
+                let reasoning = low.contains("think")
+                    || low.contains("codex")
+                    || low.contains("high")
+                    || low.contains("medium")
+                    || low.contains("low")
+                    || low == "auto";
+                out.push(ModelInfo {
+                    id: id.to_string(),
+                    name: if name.is_empty() {
+                        id.to_string()
+                    } else {
+                        name.to_string()
+                    },
+                    provider: "cursor".to_string(),
+                    reasoning,
+                    context_window: 0,
+                    max_tokens: 0,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Discover models supported by a given backend CLI (blocking; call from `spawn_blocking`).
+pub fn discover_backend_models(kind: BackendKind) -> Vec<ModelInfo> {
+    match kind {
+        BackendKind::Agy => {
+            if let Ok(bin) = find_backend_binary(BackendKind::Agy, None) {
+                if let Ok(out) = std::process::Command::new(bin)
+                    .arg("models")
+                    .stdin(Stdio::null())
+                    .output()
+                {
+                    if out.status.success() {
+                        let parsed = parse_agy_models_output(&String::from_utf8_lossy(&out.stdout));
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+            default_models_for_backend(BackendKind::Agy)
+        }
+        BackendKind::Cursor => {
+            if let Ok(bin) = find_backend_binary(BackendKind::Cursor, None) {
+                if let Ok(out) = std::process::Command::new(bin)
+                    .arg("--list-models")
+                    .stdin(Stdio::null())
+                    .output()
+                {
+                    if out.status.success() {
+                        let parsed =
+                            parse_cursor_models_output(&String::from_utf8_lossy(&out.stdout));
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+            default_models_for_backend(BackendKind::Cursor)
+        }
+        BackendKind::OpenCode => {
+            if let Ok(bin) = find_backend_binary(BackendKind::OpenCode, None) {
+                if let Ok(out) = std::process::Command::new(bin)
+                    .arg("models")
+                    .stdin(Stdio::null())
+                    .output()
+                {
+                    if out.status.success() {
+                        let mut list = Vec::new();
+                        for line in String::from_utf8_lossy(&out.stdout).lines() {
+                            let clean = strip_ansi_and_zw(line);
+                            let t = clean.trim();
+                            if t.is_empty() || is_shell_env_noise(t) || t.contains(' ') {
+                                continue;
+                            }
+                            list.push(ModelInfo {
+                                id: t.to_string(),
+                                name: t.to_string(),
+                                provider: "opencode".to_string(),
+                                reasoning: true,
+                                context_window: 0,
+                                max_tokens: 0,
+                            });
+                        }
+                        if !list.is_empty() {
+                            return list;
+                        }
+                    }
+                }
+            }
+            default_models_for_backend(BackendKind::OpenCode)
+        }
+        BackendKind::Claude | BackendKind::Codex | BackendKind::Pi => {
+            default_models_for_backend(kind)
         }
     }
 }
@@ -280,6 +730,8 @@ impl AgentHandle {
                     cwd.to_path_buf(),
                     model.map(|s| s.to_string()),
                     session.map(|s| s.to_string()),
+                    thinking.map(|s| s.to_string()),
+                    AgentMode::Agent,
                     permission_policy,
                     session_key,
                     event_tx,
@@ -328,7 +780,17 @@ impl AgentHandle {
     pub async fn set_thinking_level(&self, level: &str) -> Result<()> {
         match self {
             Self::Pi(c) => c.set_thinking_level(level).await,
-            Self::Acp(_) | Self::StreamCli(_) => Ok(()),
+            Self::Acp(_) => Ok(()),
+            Self::StreamCli(c) => {
+                c.set_thinking_level(level.to_string()).await;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn set_mode(&self, mode: AgentMode) {
+        if let Self::StreamCli(c) = self {
+            c.set_mode(mode).await;
         }
     }
 
@@ -424,6 +886,9 @@ impl AcpClient {
 
         let session_id = Arc::new(Mutex::new(None));
         let policy_arc = Arc::new(Mutex::new(permission_policy));
+        let initial_model = model
+            .filter(|m| !m.is_empty() && *m != "agy-default")
+            .map(|m| m.to_string());
         let sid_bg = Arc::clone(&session_id);
         let stdin_bg = Arc::clone(&stdin);
         let policy_bg = Arc::clone(&policy_arc);
@@ -431,6 +896,7 @@ impl AcpClient {
         let sk_bg = session_key.clone();
 
         tokio::spawn(async move {
+            let mut initial_model_pending = initial_model;
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -449,6 +915,20 @@ impl AcpClient {
                     *sid_bg.lock().await = Some(sid.to_string());
                     let _ =
                         tx_bg.send((sk_bg.clone(), RpcEvent::BackendSessionId(sid.to_string())));
+                    if let Some(m) = initial_model_pending.take() {
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": 9999,
+                            "method": "session/set_model",
+                            "params": { "sessionId": sid, "modelId": m }
+                        });
+                        if let Ok(mut s) = serde_json::to_string(&payload) {
+                            s.push('\n');
+                            let mut guard = stdin_bg.lock().await;
+                            let _ = guard.write_all(s.as_bytes()).await;
+                            let _ = guard.flush().await;
+                        }
+                    }
                 }
                 // Handle bidirectional ACP permission requests
                 if let Some((req_id, tool_name, detail, allow_opt)) =
@@ -813,6 +1293,8 @@ pub struct StreamCliClient {
     cwd: PathBuf,
     model: Arc<Mutex<Option<String>>>,
     resume_id: Arc<Mutex<Option<String>>>,
+    thinking: Arc<Mutex<Option<String>>>,
+    mode: Arc<Mutex<AgentMode>>,
     permission_policy: Arc<Mutex<PermissionPolicy>>,
     active_child: Arc<Mutex<Option<Child>>>,
     session_key: String,
@@ -827,6 +1309,8 @@ impl StreamCliClient {
         cwd: PathBuf,
         model: Option<String>,
         resume_id: Option<String>,
+        thinking: Option<String>,
+        mode: AgentMode,
         permission_policy: PermissionPolicy,
         session_key: String,
         event_tx: mpsc::UnboundedSender<(String, RpcEvent)>,
@@ -837,6 +1321,8 @@ impl StreamCliClient {
             cwd,
             model: Arc::new(Mutex::new(model)),
             resume_id: Arc::new(Mutex::new(resume_id)),
+            thinking: Arc::new(Mutex::new(thinking)),
+            mode: Arc::new(Mutex::new(mode)),
             permission_policy: Arc::new(Mutex::new(permission_policy)),
             active_child: Arc::new(Mutex::new(None)),
             session_key,
@@ -846,6 +1332,14 @@ impl StreamCliClient {
 
     pub async fn set_permission_policy(&self, policy: PermissionPolicy) {
         *self.permission_policy.lock().await = policy;
+    }
+
+    pub async fn set_thinking_level(&self, level: String) {
+        *self.thinking.lock().await = Some(level);
+    }
+
+    pub async fn set_mode(&self, mode: AgentMode) {
+        *self.mode.lock().await = mode;
     }
 
     pub fn emit_initial_state(&self) {
@@ -860,6 +1354,18 @@ impl StreamCliClient {
             .ok()
             .and_then(|m| m.clone())
             .unwrap_or_else(|| default_m.to_string());
+        let thinking_level = self
+            .thinking
+            .try_lock()
+            .ok()
+            .and_then(|t| t.clone())
+            .or_else(|| {
+                self.kind
+                    .capabilities()
+                    .clamp_thinking("medium")
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "off".to_string());
         let _ = self.event_tx.send((
             self.session_key.clone(),
             RpcEvent::State(PiState {
@@ -871,7 +1377,7 @@ impl StreamCliClient {
                     context_window: 0,
                     max_tokens: 0,
                 }),
-                thinking_level: "medium".to_string(),
+                thinking_level,
                 ..Default::default()
             }),
         ));
@@ -886,10 +1392,14 @@ impl StreamCliClient {
         let model = self.model.lock().await.clone();
         let resume = self.resume_id.lock().await.clone();
         let policy = *self.permission_policy.lock().await;
+        let mode = *self.mode.lock().await;
+        let thinking = self.thinking.lock().await.clone();
 
-        let args = build_stream_cli_args(
+        let args = build_stream_cli_args_with_options(
             self.kind,
             policy,
+            mode,
+            thinking.as_deref(),
             model.as_deref(),
             resume.as_deref(),
             message,
@@ -985,10 +1495,24 @@ impl StreamCliClient {
 }
 
 /// Build CLI arguments for one-shot streaming backends (`cursor`, `opencode`, `claude`, `codex`),
-/// translating `PermissionPolicy` into each CLI's native permission/sandbox flags.
+/// translating `PermissionPolicy`, `AgentMode`, and `thinking` into each CLI's native flags.
+#[allow(dead_code)]
 pub fn build_stream_cli_args(
     kind: BackendKind,
     policy: PermissionPolicy,
+    model: Option<&str>,
+    resume: Option<&str>,
+    message: &str,
+) -> Result<Vec<String>> {
+    build_stream_cli_args_with_options(kind, policy, AgentMode::Agent, None, model, resume, message)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_stream_cli_args_with_options(
+    kind: BackendKind,
+    policy: PermissionPolicy,
+    mode: AgentMode,
+    thinking: Option<&str>,
     model: Option<&str>,
     resume: Option<&str>,
     message: &str,
@@ -1002,7 +1526,12 @@ pub fn build_stream_cli_args(
                 "stream-json".into(),
                 "--stream-partial-output".into(),
             ]);
-            if policy == PermissionPolicy::FullAuto {
+            match mode {
+                AgentMode::Plan => args.extend(["--mode".into(), "plan".into()]),
+                AgentMode::Ask => args.extend(["--mode".into(), "ask".into()]),
+                AgentMode::Agent => {}
+            }
+            if policy == PermissionPolicy::FullAuto && mode == AgentMode::Agent {
                 args.push("-f".into());
             }
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "auto") {
@@ -1014,12 +1543,10 @@ pub fn build_stream_cli_args(
             args.push(message.into());
         }
         BackendKind::OpenCode => {
-            args.extend([
-                "run".into(),
-                "--format".into(),
-                "json".into(),
-                "--thinking".into(),
-            ]);
+            args.extend(["run".into(), "--format".into(), "json".into()]);
+            if thinking != Some("off") {
+                args.push("--thinking".into());
+            }
             if policy == PermissionPolicy::FullAuto {
                 args.push("--auto".into());
             }
@@ -1039,12 +1566,19 @@ pub fn build_stream_cli_args(
                 "--verbose".into(),
                 "--include-partial-messages".into(),
             ]);
-            let perm_mode = match policy {
-                PermissionPolicy::FullAuto => "bypassPermissions",
-                PermissionPolicy::Ask => "default",
-                PermissionPolicy::ReadOnly => "plan",
+            let perm_mode = if mode == AgentMode::Plan {
+                "plan"
+            } else {
+                match policy {
+                    PermissionPolicy::FullAuto => "bypassPermissions",
+                    PermissionPolicy::Ask => "default",
+                    PermissionPolicy::ReadOnly => "plan",
+                }
             };
             args.extend(["--permission-mode".into(), perm_mode.into()]);
+            if let Some(t) = thinking.filter(|t| !t.is_empty() && *t != "off") {
+                args.extend(["--effort".into(), t.into()]);
+            }
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default") {
                 args.extend(["--model".into(), m.into()]);
             }
@@ -1059,10 +1593,13 @@ pub fn build_stream_cli_args(
             } else {
                 args.extend(["exec".into(), "--json".into()]);
             }
-            match policy {
-                PermissionPolicy::FullAuto => args.push("--full-auto".into()),
-                PermissionPolicy::ReadOnly => args.extend(["--sandbox".into(), "read-only".into()]),
-                PermissionPolicy::Ask => {}
+            if mode != AgentMode::Agent || policy == PermissionPolicy::ReadOnly {
+                args.extend(["--sandbox".into(), "read-only".into()]);
+            } else if policy == PermissionPolicy::FullAuto {
+                args.push("--full-auto".into());
+            }
+            if let Some(t) = thinking.filter(|t| !t.is_empty() && *t != "off") {
+                args.extend(["-c".into(), format!("model_reasoning_effort={t}")]);
             }
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default") {
                 args.extend(["--model".into(), m.into()]);
@@ -1512,5 +2049,103 @@ mod tests {
         // No CLIs installed returns a helpful error
         let err = resolve_startup_backend(None, None, BackendKind::Pi, &[]).unwrap_err();
         assert!(err.to_string().contains("No supported agent CLI found"));
+    }
+
+    #[test]
+    fn capabilities_matrix_model_parsers_and_mode_thinking_flags() {
+        // Pi: supports thinking & compact, no permission policies
+        let pi = BackendKind::Pi.capabilities();
+        assert!(!pi.supports_permissions());
+        assert!(pi.supports_thinking());
+        assert!(pi.supports_compact);
+        assert!(pi.worktree_always_on);
+
+        // Agy: supports all 3 permissions, no separate thinking knob (encoded in model IDs), no compact
+        let agy = BackendKind::Agy.capabilities();
+        assert_eq!(agy.permissions.len(), 3);
+        assert!(!agy.supports_thinking());
+        assert!(!agy.supports_compact);
+        assert!(agy.worktree_always_on);
+
+        // Cursor: FullAuto + Ask only, no ReadOnly permission, no separate thinking knob
+        let cur = BackendKind::Cursor.capabilities();
+        assert!(cur.supports_permission(PermissionPolicy::FullAuto));
+        assert!(cur.supports_permission(PermissionPolicy::Ask));
+        assert!(!cur.supports_permission(PermissionPolicy::ReadOnly));
+        assert!(!cur.supports_thinking());
+
+        // Claude & Codex: permissions + thinking levels
+        assert!(BackendKind::Claude.capabilities().supports_thinking());
+        assert!(BackendKind::Codex.capabilities().supports_thinking());
+        assert!(BackendKind::OpenCode.capabilities().supports_thinking());
+
+        // Parse agy-cli models output (skips shell noise & header)
+        let agy_raw = "bash: ml: line 1: syntax error\nFetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
+        let agy_models = parse_agy_models_output(agy_raw);
+        assert_eq!(agy_models.len(), 2);
+        assert_eq!(agy_models[0].id, "gemini-4-neon-high");
+        assert_eq!(agy_models[0].name, "Gemini 4 Neon (High)");
+
+        // Parse cursor-agent --list-models output (strips zero-width chars & header)
+        let cur_raw = "Available models\n\nauto - Auto (current, default)\ngrok-4.7-low-fast - Grok 4.7 Low Fast\u{200b}\n";
+        let cur_models = parse_cursor_models_output(cur_raw);
+        assert_eq!(cur_models.len(), 2);
+        assert_eq!(cur_models[0].id, "auto");
+        assert_eq!(cur_models[1].name, "Grok 4.7 Low Fast");
+
+        // Mode & thinking CLI flag translation
+        let cur_plan = build_stream_cli_args_with_options(
+            BackendKind::Cursor,
+            PermissionPolicy::FullAuto,
+            AgentMode::Plan,
+            None,
+            Some("composer-2.5"),
+            None,
+            "plan it",
+        )
+        .unwrap();
+        assert!(cur_plan.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!cur_plan.contains(&"-f".to_string()));
+
+        let cld_effort = build_stream_cli_args_with_options(
+            BackendKind::Claude,
+            PermissionPolicy::FullAuto,
+            AgentMode::Plan,
+            Some("high"),
+            Some("opus"),
+            None,
+            "analyze",
+        )
+        .unwrap();
+        assert!(cld_effort
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "plan"]));
+        assert!(cld_effort.windows(2).any(|w| w == ["--effort", "high"]));
+
+        let cdx_effort = build_stream_cli_args_with_options(
+            BackendKind::Codex,
+            PermissionPolicy::FullAuto,
+            AgentMode::Agent,
+            Some("xhigh"),
+            None,
+            None,
+            "solve",
+        )
+        .unwrap();
+        assert!(cdx_effort
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=xhigh"]));
+
+        let oc_no_think = build_stream_cli_args_with_options(
+            BackendKind::OpenCode,
+            PermissionPolicy::Ask,
+            AgentMode::Agent,
+            Some("off"),
+            None,
+            None,
+            "hi",
+        )
+        .unwrap();
+        assert!(!oc_no_think.contains(&"--thinking".to_string()));
     }
 }

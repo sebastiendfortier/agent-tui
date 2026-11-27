@@ -143,23 +143,36 @@ fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         " Mouse:OFF (F9) "
     };
-    let perm_btn = format!(" {} ", app.permission_policy.badge());
+    let show_perm = app.backend.capabilities().supports_permissions();
+    let perm_btn = if show_perm {
+        format!(" {} ", app.permission_policy.badge())
+    } else {
+        String::new()
+    };
     let cust_btn = " ⚙ Customize ";
     let help_btn = " ? Help ";
 
     let right_len = tok_str.chars().count()
-        + perm_btn.chars().count()
+        + if show_perm {
+            perm_btn.chars().count() + 1
+        } else {
+            0
+        }
         + mouse_btn.chars().count()
         + cust_btn.chars().count()
         + help_btn.chars().count()
-        + 4;
+        + 3;
     let left_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
 
     let mut rx = area.x + (left_len + pad + tok_str.chars().count()) as u16;
-    let pw = perm_btn.chars().count() as u16;
-    app.hits.perm_badge_btn = Rect::new(rx, area.y, pw, 1);
-    rx += pw + 1;
+    if show_perm {
+        let pw = perm_btn.chars().count() as u16;
+        app.hits.perm_badge_btn = Rect::new(rx, area.y, pw, 1);
+        rx += pw + 1;
+    } else {
+        app.hits.perm_badge_btn = Rect::default();
+    }
     let mw = mouse_btn.chars().count() as u16;
     app.hits.mouse_toggle_btn = Rect::new(rx, area.y, mw, 1);
     rx += mw + 1;
@@ -173,19 +186,21 @@ fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     if !tok_str.is_empty() {
         spans.push(Span::styled(tok_str, Style::default().fg(Theme::muted())));
     }
-    let perm_col = match app.permission_policy {
-        crate::config::PermissionPolicy::FullAuto => Theme::amber(),
-        crate::config::PermissionPolicy::Ask => Theme::accent_cyan(),
-        crate::config::PermissionPolicy::ReadOnly => Theme::green(),
-    };
-    spans.push(Span::styled(
-        perm_btn,
-        Style::default()
-            .fg(perm_col)
-            .bg(Theme::pill_bg())
-            .add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::raw(" "));
+    if show_perm {
+        let perm_col = match app.permission_policy {
+            crate::config::PermissionPolicy::FullAuto => Theme::amber(),
+            crate::config::PermissionPolicy::Ask => Theme::accent_cyan(),
+            crate::config::PermissionPolicy::ReadOnly => Theme::green(),
+        };
+        spans.push(Span::styled(
+            perm_btn,
+            Style::default()
+                .fg(perm_col)
+                .bg(Theme::pill_bg())
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+    }
     spans.push(Span::styled(
         mouse_btn,
         Style::default()
@@ -521,13 +536,21 @@ mod tests {
         assert!(perm_screen.contains("Tool Permission Request"));
         assert!(perm_screen.contains("cargo test"));
 
-        // Worktree badge & Turbo permission badge in top bar
+        // Worktree badge & Turbo permission badge in top bar (permission badge shown for capable backends, hidden for Pi)
         app.modal = ActiveModal::None;
         app.git.branch = Some("agent/s2".into());
         app.git.is_worktree = true;
+        let pi_screen = render_to_string(&mut app, 120, 34);
+        assert!(pi_screen.contains("[WT]"));
+        assert!(!pi_screen.contains("Turbo"));
+
+        app.backend = crate::backend::BackendKind::Agy;
+        app.sync_active_backend_capabilities();
         let wt_screen = render_to_string(&mut app, 120, 34);
         assert!(wt_screen.contains("[WT]"));
         assert!(wt_screen.contains("Turbo"));
+        // Agy has no separate thinking pill in the composer
+        assert_eq!(app.hits.thinking_pill, Rect::default());
 
         // Narrow terminal responsive layout (hides sidebar & inspector cleanly)
         let narrow = render_to_string(&mut app, 60, 18);
@@ -782,5 +805,72 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&proj_a);
         let _ = std::fs::remove_dir_all(&proj_b);
+    }
+
+    #[test]
+    fn new_agent_modal_and_live_ui_sync_across_all_six_backends() {
+        use crate::backend::BackendKind;
+
+        let mut app = make_app();
+        app.available_backends = BackendKind::ALL.to_vec();
+        app.set_backend_models(
+            BackendKind::Agy,
+            vec![ModelInfo {
+                id: "gemini-4-neon-high".into(),
+                name: "Gemini 4 Neon (High)".into(),
+                provider: "agy".into(),
+                reasoning: true,
+                context_window: 0,
+                max_tokens: 0,
+            }],
+        );
+        app.set_backend_models(
+            BackendKind::Cursor,
+            vec![ModelInfo {
+                id: "composer-2.5".into(),
+                name: "Composer 2.5".into(),
+                provider: "cursor".into(),
+                reasoning: true,
+                context_window: 0,
+                max_tokens: 0,
+            }],
+        );
+
+        for kind in BackendKind::ALL {
+            app.backend = kind;
+            app.sync_active_backend_capabilities();
+            app.open_new_agent_modal();
+            let list = app.models_for_backend(kind).to_vec();
+            if let ActiveModal::NewAgent(ref mut form) = app.modal {
+                form.branches = vec!["main".into()];
+                form.sync_to_backend(&list);
+                assert!(form.use_worktree, "worktree locked ON for {kind:?}");
+            }
+            let modal_screen = render_to_string(&mut app, 130, 36);
+            assert!(modal_screen.contains("Perms"));
+            assert!(modal_screen.contains("always active"));
+            if kind == BackendKind::Pi {
+                assert!(modal_screen.contains("not supported by pi"));
+            }
+            if matches!(kind, BackendKind::Agy | BackendKind::Cursor) {
+                assert!(modal_screen.contains("set via model selection"));
+            }
+
+            // Live UI check
+            app.modal = ActiveModal::None;
+            let live_screen = render_to_string(&mut app, 130, 36);
+            let caps = kind.capabilities();
+            if caps.supports_permissions() {
+                assert_ne!(app.hits.perm_badge_btn, Rect::default());
+            } else {
+                assert_eq!(app.hits.perm_badge_btn, Rect::default());
+                assert!(!live_screen.contains("Turbo"));
+            }
+            if caps.supports_thinking() {
+                assert_ne!(app.hits.thinking_pill, Rect::default());
+            } else {
+                assert_eq!(app.hits.thinking_pill, Rect::default());
+            }
+        }
     }
 }

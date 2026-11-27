@@ -89,6 +89,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let caps = app.backend.capabilities();
     let mode_color = match app.agent_mode {
         AgentMode::Agent => Theme::accent(),
         AgentMode::Plan => Theme::purple(),
@@ -97,7 +98,12 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let mode_txt = format!(" {} {} ", app.agent_mode.icon(), app.agent_mode.label());
     let model_txt = format!(" ❖ {} ", app.current_model_name());
-    let think_txt = format!(" ⚡ {} ", app.current_thinking_label());
+    let show_think = caps.supports_thinking();
+    let think_txt = if show_think {
+        format!(" ⚡ {} ", app.current_thinking_label())
+    } else {
+        String::new()
+    };
     let send_txt = if app.is_streaming {
         " ■ Stop "
     } else {
@@ -111,11 +117,16 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let model_w = model_txt.chars().count() as u16;
     app.hits.model_pill = Rect::new(x, area.y, model_w, 1);
-    x += model_w + 1;
+    x += model_w;
 
-    let think_w = think_txt.chars().count() as u16;
-    app.hits.thinking_pill = Rect::new(x, area.y, think_w, 1);
-    x += think_w;
+    if show_think {
+        x += 1;
+        let think_w = think_txt.chars().count() as u16;
+        app.hits.thinking_pill = Rect::new(x, area.y, think_w, 1);
+        x += think_w;
+    } else {
+        app.hits.thinking_pill = Rect::default();
+    }
 
     let send_w = send_txt.chars().count() as u16;
     let send_x = area.x + area.width.saturating_sub(send_w);
@@ -123,7 +134,7 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let pad = send_x.saturating_sub(x) as usize;
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             mode_txt,
             Style::default()
@@ -136,8 +147,10 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
             model_txt,
             Style::default().fg(Theme::text_soft()).bg(Theme::pill_bg()),
         ),
-        Span::raw(" "),
-        Span::styled(
+    ];
+    if show_think {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
             think_txt,
             Style::default()
                 .fg(if app.current_thinking_label() == "off" {
@@ -146,22 +159,22 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
                     Theme::amber()
                 })
                 .bg(Theme::pill_bg()),
-        ),
-        Span::raw(" ".repeat(pad)),
-        Span::styled(
-            send_txt,
-            Style::default()
-                .fg(Theme::bg())
-                .bg(if app.is_streaming {
-                    Theme::red()
-                } else {
-                    Theme::accent()
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
+        ));
+    }
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.push(Span::styled(
+        send_txt,
+        Style::default()
+            .fg(Theme::bg())
+            .bg(if app.is_streaming {
+                Theme::red()
+            } else {
+                Theme::accent()
+            })
+            .add_modifier(Modifier::BOLD),
+    ));
 
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 pub fn render_completions(frame: &mut Frame, app: &App) {

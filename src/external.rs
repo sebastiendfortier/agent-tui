@@ -437,6 +437,7 @@ pub fn list_git_branches(dir: &Path) -> Vec<String> {
 }
 
 /// Checkout a git branch if different from current.
+#[allow(dead_code)]
 pub fn checkout_git_branch(dir: &Path, branch: &str) -> Result<()> {
     let status = Command::new("git")
         .args(["checkout", branch])

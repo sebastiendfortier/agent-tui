@@ -15,7 +15,7 @@ mod ui;
 use anyhow::Result;
 use app::{
     ActiveModal, App, ChatItem, CustomTab, DragTarget, ExternalTool, FocusPane, FolderBrowserState,
-    InspectorTab, PendingAction, THINKING_LEVELS,
+    InspectorTab, PendingAction,
 };
 use backend::{
     cycle_available_backend, detect_installed_backends, resolve_startup_backend, AgentHandle,
@@ -152,6 +152,22 @@ async fn main() -> Result<()> {
 
     let mut app = App::new(cwd, bin_path.display().to_string());
     app.backend = initial_backend;
+    app.sync_active_backend_capabilities();
+
+    // Background model discovery for all installed non-Pi backends so switching CLI in
+    // "+ New Conversation" or ModelPicker immediately shows each agent's real models.
+    let (models_tx, mut models_rx) =
+        mpsc::unbounded_channel::<(BackendKind, Vec<pi::rpc::ModelInfo>)>();
+    for &kind in &app.available_backends {
+        if kind != BackendKind::Pi {
+            let tx = models_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let discovered = backend::discover_backend_models(kind);
+                let _ = tx.send((kind, discovered));
+            });
+        }
+    }
+
     let mut events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(90));
 
@@ -205,6 +221,11 @@ async fn main() -> Result<()> {
                         let _ = client.set_thinking_level(&level).await;
                     }
                 }
+                PendingAction::SetMode(mode) => {
+                    if let Some(client) = clients.get(&app.active_session_key) {
+                        client.set_mode(mode).await;
+                    }
+                }
                 PendingAction::NewSession => {
                     app.save_active_session();
                     app.persist_active_session();
@@ -239,8 +260,9 @@ async fn main() -> Result<()> {
                     backend: target_backend,
                     cwd: target_cwd,
                     branch,
-                    use_worktree,
+                    use_worktree: _,
                     model_id,
+                    permission_policy,
                     mode,
                     thinking,
                 } => {
@@ -254,8 +276,9 @@ async fn main() -> Result<()> {
                     app.persist_active_session();
                     let new_key = app.alloc_session_key();
 
-                    let (spawn_dir, worktree_repo, wt_branch) = if use_worktree
-                        && git::git_repo_root(&dir).is_some()
+                    // Worktree isolation is ALWAYS enabled in git repos regardless of backend.
+                    let (spawn_dir, worktree_repo, wt_branch) = if git::git_repo_root(&dir)
+                        .is_some()
                     {
                         match git::create_session_worktree(&dir, branch.as_deref(), &new_key) {
                             Ok(wt) => (wt.path, Some(wt.repo_root), Some(wt.branch)),
@@ -265,19 +288,14 @@ async fn main() -> Result<()> {
                             }
                         }
                     } else {
-                        if let Some(ref br) = branch {
-                            let current_br = git::collect_git_snapshot(&dir).branch;
-                            if current_br.as_deref() != Some(br.as_str()) {
-                                if let Err(e) = external::checkout_git_branch(&dir, br) {
-                                    app.toast(format!("{e}"));
-                                }
-                            }
-                        }
                         (dir.clone(), None, None)
                     };
 
-                    let model_arg = if target_backend == BackendKind::Pi {
-                        model_id.as_deref()
+                    let caps = target_backend.capabilities();
+                    let clamped_policy = caps.clamp_permission(permission_policy);
+                    let clamped_mode = caps.clamp_mode(mode);
+                    let thinking_arg = if caps.supports_thinking() && !thinking.is_empty() {
+                        Some(thinking.as_str())
                     } else {
                         None
                     };
@@ -287,15 +305,16 @@ async fn main() -> Result<()> {
                         None,
                         &spawn_dir,
                         None,
-                        model_arg,
-                        Some(thinking.as_str()),
-                        app.permission_policy,
+                        model_id.as_deref(),
+                        thinking_arg,
+                        clamped_policy,
                         new_key.clone(),
                         event_tx.clone(),
                     )
                     .await
                     {
                         Ok((new_handle, new_bin)) => {
+                            new_handle.set_mode(clamped_mode).await;
                             clients.insert(new_key.clone(), new_handle);
                             app.active_unified_id = app.alloc_unified_id(&new_key);
                             app.active_backend_session_id = None;
@@ -304,7 +323,10 @@ async fn main() -> Result<()> {
                             app.pi_bin_label = new_bin.display().to_string();
                             app.active_worktree_repo = worktree_repo;
                             app.cwd = spawn_dir.clone();
-                            app.agent_mode = mode;
+                            app.permission_policy = clamped_policy;
+                            app.agent_mode = clamped_mode;
+                            app.pi_state.thinking_level = thinking_arg.unwrap_or("").to_string();
+                            app.sync_active_backend_capabilities();
                             app.items.clear();
                             app.is_streaming = false;
                             app.chat_scroll = 0;
@@ -493,6 +515,7 @@ async fn main() -> Result<()> {
                                             form.folder = chosen;
                                             form.branches = branches;
                                             form.branch_idx = 0;
+                                            form.use_worktree = !form.branches.is_empty();
                                         }
                                     }
                                 }
@@ -514,6 +537,7 @@ async fn main() -> Result<()> {
                                             form.folder = chosen;
                                             form.branches = branches;
                                             form.branch_idx = 0;
+                                            form.use_worktree = !form.branches.is_empty();
                                         }
                                     }
                                 }
@@ -543,6 +567,9 @@ async fn main() -> Result<()> {
             }
             Some((sk, ev)) = rpc_rx.recv() => {
                 app.handle_rpc_event_for(&sk, ev);
+            }
+            Some((kind, models)) = models_rx.recv() => {
+                app.set_backend_models(kind, models);
             }
             Some(Ok(term_ev)) = events.next() => {
                 match term_ev {
@@ -711,8 +738,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::BackTab => {
-            app.agent_mode = app.agent_mode.next();
-            app.toast(format!("Mode: {}", app.agent_mode.label()));
+            app.cycle_mode();
             return;
         }
         KeyCode::Esc => {
@@ -1133,13 +1159,19 @@ fn handle_inspector_key(app: &mut App, key: KeyEvent) {
 }
 
 fn submit_new_agent_form(app: &mut App, form: app::NewAgentForm) {
-    let model = app.models.get(form.model_idx).cloned();
+    let caps = form.backend.capabilities();
+    let backend_models = app.models_for_backend(form.backend);
+    let model = backend_models.get(form.model_idx).cloned();
     let branch = form.branches.get(form.branch_idx).cloned();
-    let thinking = THINKING_LEVELS
-        .get(form.thinking_idx)
-        .copied()
-        .unwrap_or("off")
-        .to_string();
+    let thinking = if caps.supports_thinking() {
+        caps.thinking_levels
+            .get(form.thinking_idx)
+            .copied()
+            .unwrap_or("off")
+            .to_string()
+    } else {
+        String::new()
+    };
     let target_dir = external::expand_tilde(&form.folder);
     if target_dir.exists() && !external::is_dir_writable(&target_dir) {
         app.toast(format!(
@@ -1148,16 +1180,21 @@ fn submit_new_agent_form(app: &mut App, form: app::NewAgentForm) {
         ));
         return;
     }
+    let fallback_model = if form.backend == BackendKind::Pi && !app.config.default_model.is_empty()
+    {
+        Some(app.config.default_model.clone())
+    } else {
+        None
+    };
     app.modal = ActiveModal::None;
     app.pending_actions.push(PendingAction::StartNewAgent {
         backend: form.backend,
         cwd: target_dir,
         branch,
-        use_worktree: form.use_worktree,
-        model_id: model
-            .map(|m| m.id)
-            .or_else(|| Some(app.config.default_model.clone())),
-        mode: form.mode,
+        use_worktree: !form.branches.is_empty(),
+        model_id: model.map(|m| m.id).or(fallback_model),
+        permission_policy: caps.clamp_permission(form.permission_policy),
+        mode: caps.clamp_mode(form.mode),
         thinking,
     });
 }
@@ -1178,6 +1215,7 @@ fn confirm_folder_browser(app: &mut App) {
     if let Some((folder, mut form)) = chosen {
         form.branches = external::list_git_branches(std::path::Path::new(&folder));
         form.branch_idx = 0;
+        form.use_worktree = !form.branches.is_empty();
         form.folder = folder;
         app.modal = ActiveModal::NewAgent(form);
     }
@@ -1209,8 +1247,14 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
 
     match &mut app.modal {
         ActiveModal::NewAgent(form) => match key.code {
-            KeyCode::Down => form.field = (form.field + 1) % 7,
-            KeyCode::Up => form.field = if form.field == 0 { 6 } else { form.field - 1 },
+            KeyCode::Down => form.field = (form.field + 1) % app::NewAgentForm::FIELD_COUNT,
+            KeyCode::Up => {
+                form.field = if form.field == 0 {
+                    app::NewAgentForm::FIELD_COUNT - 1
+                } else {
+                    form.field - 1
+                };
+            }
             KeyCode::F(3) => {
                 let start = external::expand_tilde(&form.folder);
                 let form_clone = form.clone();
@@ -1233,13 +1277,21 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     ExternalTool::BrowseFolderYazi(start),
                 ));
             }
-            KeyCode::Char(' ') if form.field == 3 && !form.branches.is_empty() => {
-                form.use_worktree = !form.use_worktree;
-            }
             KeyCode::Left => match form.field {
                 0 => {
                     form.backend =
                         cycle_available_backend(form.backend, &app.available_backends, false);
+                    let models = app
+                        .models_by_backend
+                        .get(&form.backend)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.as_slice())
+                        .unwrap_or(if form.backend == app.backend {
+                            app.models.as_slice()
+                        } else {
+                            &[]
+                        });
+                    form.sync_to_backend(models);
                 }
                 2 if !form.branches.is_empty() => {
                     form.branch_idx = if form.branch_idx == 0 {
@@ -1248,23 +1300,47 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                         form.branch_idx - 1
                     };
                 }
-                3 if !form.branches.is_empty() => {
-                    form.use_worktree = !form.use_worktree;
+                // Field 3 (Worktree) is locked ON in git repos
+                4 => {
+                    let mlen = app
+                        .models_by_backend
+                        .get(&form.backend)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.len())
+                        .unwrap_or(if form.backend == app.backend {
+                            app.models.len()
+                        } else {
+                            0
+                        });
+                    if mlen > 0 {
+                        form.model_idx = if form.model_idx == 0 {
+                            mlen - 1
+                        } else {
+                            form.model_idx - 1
+                        };
+                    }
                 }
-                4 if !app.models.is_empty() => {
-                    form.model_idx = if form.model_idx == 0 {
-                        app.models.len() - 1
-                    } else {
-                        form.model_idx - 1
-                    };
+                5 => {
+                    if let Some(prev) = form
+                        .backend
+                        .capabilities()
+                        .next_permission(form.permission_policy, false)
+                    {
+                        form.permission_policy = prev;
+                    }
                 }
-                5 => form.mode = form.mode.next().next(),
                 6 => {
-                    form.thinking_idx = if form.thinking_idx == 0 {
-                        THINKING_LEVELS.len() - 1
-                    } else {
-                        form.thinking_idx - 1
-                    };
+                    form.mode = form.backend.capabilities().next_mode(form.mode, false);
+                }
+                7 => {
+                    let levels = form.backend.capabilities().thinking_levels;
+                    if !levels.is_empty() {
+                        form.thinking_idx = if form.thinking_idx == 0 {
+                            levels.len() - 1
+                        } else {
+                            form.thinking_idx - 1
+                        };
+                    }
                 }
                 _ => {}
             },
@@ -1272,19 +1348,54 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 0 => {
                     form.backend =
                         cycle_available_backend(form.backend, &app.available_backends, true);
+                    let models = app
+                        .models_by_backend
+                        .get(&form.backend)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.as_slice())
+                        .unwrap_or(if form.backend == app.backend {
+                            app.models.as_slice()
+                        } else {
+                            &[]
+                        });
+                    form.sync_to_backend(models);
                 }
                 2 if !form.branches.is_empty() => {
                     form.branch_idx = (form.branch_idx + 1) % form.branches.len();
                 }
-                3 if !form.branches.is_empty() => {
-                    form.use_worktree = !form.use_worktree;
+                // Field 3 (Worktree) is locked ON in git repos
+                4 => {
+                    let mlen = app
+                        .models_by_backend
+                        .get(&form.backend)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.len())
+                        .unwrap_or(if form.backend == app.backend {
+                            app.models.len()
+                        } else {
+                            0
+                        });
+                    if mlen > 0 {
+                        form.model_idx = (form.model_idx + 1) % mlen;
+                    }
                 }
-                4 if !app.models.is_empty() => {
-                    form.model_idx = (form.model_idx + 1) % app.models.len();
+                5 => {
+                    if let Some(next) = form
+                        .backend
+                        .capabilities()
+                        .next_permission(form.permission_policy, true)
+                    {
+                        form.permission_policy = next;
+                    }
                 }
-                5 => form.mode = form.mode.next(),
                 6 => {
-                    form.thinking_idx = (form.thinking_idx + 1) % THINKING_LEVELS.len();
+                    form.mode = form.backend.capabilities().next_mode(form.mode, true);
+                }
+                7 => {
+                    let levels = form.backend.capabilities().thinking_levels;
+                    if !levels.is_empty() {
+                        form.thinking_idx = (form.thinking_idx + 1) % levels.len();
+                    }
                 }
                 _ => {}
             },
@@ -1294,6 +1405,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 if p.is_dir() {
                     form.branches = external::list_git_branches(&p);
                     form.branch_idx = 0;
+                    form.use_worktree = !form.branches.is_empty();
                 }
             }
             KeyCode::Char('u')
@@ -1309,6 +1421,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 if p.is_dir() {
                     form.branches = external::list_git_branches(&p);
                     form.branch_idx = 0;
+                    form.use_worktree = !form.branches.is_empty();
                 }
             }
             KeyCode::Enter => {
@@ -1371,7 +1484,13 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             _ => {}
         },
         ActiveModal::ModelPicker { selected } => {
-            let len = app.models.len();
+            let models = app
+                .models_by_backend
+                .get(&app.backend)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| app.models.clone());
+            let len = models.len();
             if len == 0 {
                 return;
             }
@@ -1385,7 +1504,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     };
                 }
                 KeyCode::Enter => {
-                    if let Some(m) = app.models.get(*selected).cloned() {
+                    if let Some(m) = models.get(*selected).cloned() {
                         app.toast(format!("Switching model -> {}", m.display_name()));
                         app.pending_actions.push(PendingAction::SetModel {
                             provider: m.provider,
@@ -1399,7 +1518,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
         }
         ActiveModal::CommandPalette { query, selected } => {
             let q = query.to_lowercase();
-            let entries: Vec<_> = App::palette_entries()
+            let entries: Vec<_> = App::palette_entries_for_backend(app.backend)
                 .into_iter()
                 .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
                 .collect();
@@ -1826,19 +1945,54 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                                     &app.available_backends,
                                     true,
                                 );
+                                let models = app
+                                    .models_by_backend
+                                    .get(&form.backend)
+                                    .filter(|v| !v.is_empty())
+                                    .map(|v| v.as_slice())
+                                    .unwrap_or(if form.backend == app.backend {
+                                        app.models.as_slice()
+                                    } else {
+                                        &[]
+                                    });
+                                form.sync_to_backend(models);
                             }
                             2 if !form.branches.is_empty() => {
                                 form.branch_idx = (form.branch_idx + 1) % form.branches.len();
                             }
-                            3 if !form.branches.is_empty() => {
-                                form.use_worktree = !form.use_worktree;
+                            // Field 3 (Worktree) is locked ON in git repos
+                            4 => {
+                                let mlen = app
+                                    .models_by_backend
+                                    .get(&form.backend)
+                                    .filter(|v| !v.is_empty())
+                                    .map(|v| v.len())
+                                    .unwrap_or(if form.backend == app.backend {
+                                        app.models.len()
+                                    } else {
+                                        0
+                                    });
+                                if mlen > 0 {
+                                    form.model_idx = (form.model_idx + 1) % mlen;
+                                }
                             }
-                            4 if !app.models.is_empty() => {
-                                form.model_idx = (form.model_idx + 1) % app.models.len();
+                            5 => {
+                                if let Some(next) = form
+                                    .backend
+                                    .capabilities()
+                                    .next_permission(form.permission_policy, true)
+                                {
+                                    form.permission_policy = next;
+                                }
                             }
-                            5 => form.mode = form.mode.next(),
                             6 => {
-                                form.thinking_idx = (form.thinking_idx + 1) % THINKING_LEVELS.len();
+                                form.mode = form.backend.capabilities().next_mode(form.mode, true);
+                            }
+                            7 => {
+                                let levels = form.backend.capabilities().thinking_levels;
+                                if !levels.is_empty() {
+                                    form.thinking_idx = (form.thinking_idx + 1) % levels.len();
+                                }
                             }
                             _ => {}
                         }
@@ -1961,8 +2115,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
 
             // Composer toolbar pills
             if contains(app.hits.mode_pill, x, y) {
-                app.agent_mode = app.agent_mode.next();
-                app.toast(format!("Mode: {}", app.agent_mode.label()));
+                app.cycle_mode();
                 return;
             }
             if contains(app.hits.model_pill, x, y) {
