@@ -356,11 +356,9 @@ async fn main() -> Result<()> {
                     }
                 }
                 PendingAction::CopyText(text) => {
-                    if let Err(e) = external::copy_to_clipboard_osc52(&text) {
-                        app.toast(format!("Copy failed: {e}"));
-                    } else {
-                        app.toast("Copied to local clipboard (OSC 52)");
-                    }
+                    app.clipboard = text.clone();
+                    let _ = external::copy_to_clipboard_osc52(&text);
+                    app.toast("Copied. Ctrl+V or right-click pastes into the composer");
                 }
                 PendingAction::ToggleMouseCapture => {
                     app.mouse_capture = !app.mouse_capture;
@@ -676,6 +674,14 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        && app.modal == ActiveModal::None
+    {
+        app.paste_clipboard();
+        return;
+    }
+
     // Active modal intercepts all keys
     if app.modal != ActiveModal::None {
         handle_modal_key(app, key);
@@ -801,11 +807,12 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Esc => {
-            if app.chat_select.is_some()
+            if (app.chat_select.is_some() || app.composer_select.is_some())
                 && app.completion_items.is_empty()
                 && !app.sidebar_filtering
             {
                 app.chat_select = None;
+                app.composer_select = None;
                 return;
             }
             if !app.completion_items.is_empty() {
@@ -1960,6 +1967,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                     app.chat_select = Some((ax, ay, x, y));
                 }
             }
+            if app.dragging == DragTarget::ComposerText {
+                if let Some((ax, ay, _, _)) = app.composer_select {
+                    app.composer_select = Some((ax, ay, x, y));
+                }
+            }
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if app.modal != ActiveModal::None {
@@ -2381,6 +2393,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 return;
             }
 
+            if contains(app.hits.composer_editor, x, y) {
+                app.focus = FocusPane::Composer;
+                app.dragging = DragTarget::ComposerText;
+                app.composer_select = Some((x, y, x, y));
+                return;
+            }
             if contains(app.hits.composer_rect, x, y) {
                 app.focus = FocusPane::Composer;
                 return;
@@ -2425,6 +2443,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                     app.chat_select = Some((ax, ay, x, y));
                 }
             }
+            DragTarget::ComposerText => {
+                if let Some((ax, ay, _, _)) = app.composer_select {
+                    app.composer_select = Some((ax, ay, x, y));
+                }
+            }
             DragTarget::None => {}
         },
         MouseEventKind::Up(MouseButton::Left) => {
@@ -2435,7 +2458,18 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 }
                 app.copy_chat_selection();
             }
+            if app.dragging == DragTarget::ComposerText {
+                if let Some((ax, ay, _, _)) = app.composer_select {
+                    app.composer_select = Some((ax, ay, x, y));
+                }
+                app.copy_composer_selection();
+            }
             app.dragging = DragTarget::None;
+        }
+        MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Down(MouseButton::Middle) => {
+            if contains(app.hits.composer_rect, x, y) && app.modal == ActiveModal::None {
+                app.paste_clipboard();
+            }
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
             if mouse

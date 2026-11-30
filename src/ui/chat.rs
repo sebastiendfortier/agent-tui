@@ -416,7 +416,7 @@ fn render_welcome(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// Paint the dragged range with a solid accent background so it reads as a text selection.
-fn highlight_line(
+pub(crate) fn highlight_line(
     line: Line<'static>,
     origin_x: u16,
     y: u16,

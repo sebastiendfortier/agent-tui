@@ -3,7 +3,7 @@ use crate::theme::Theme;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -34,6 +34,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let editor_area = chunks[0];
     let toolbar_area = chunks[1];
+    app.hits.composer_editor = editor_area;
 
     // Editor content or placeholder
     if app.input.is_empty() {
@@ -53,12 +54,42 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             editor_area,
         );
     } else {
-        frame.render_widget(
-            Paragraph::new(app.input.as_str())
-                .style(Style::default().fg(Theme::text()))
-                .wrap(Wrap { trim: false }),
-            editor_area,
-        );
+        let select = app.composer_select;
+        let width = editor_area.width.max(1) as usize;
+        let mut lines = Vec::new();
+        let mut row = String::new();
+        let flush = |row: &mut String, lines: &mut Vec<String>| {
+            lines.push(std::mem::take(row));
+        };
+        for ch in app.input.chars() {
+            if ch == '\n' {
+                flush(&mut row, &mut lines);
+                continue;
+            }
+            row.push(ch);
+            if row.chars().count() >= width {
+                flush(&mut row, &mut lines);
+            }
+        }
+        if !row.is_empty() || lines.is_empty() {
+            lines.push(row);
+        }
+        let rendered: Vec<Line<'static>> = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let y = editor_area.y + i as u16;
+                app.hits
+                    .composer_line_text
+                    .push((editor_area.x, y, text.clone()));
+                let line = Line::from(Span::styled(text, Style::default().fg(Theme::text())));
+                match select {
+                    Some(sel) => crate::ui::chat::highlight_line(line, editor_area.x, y, sel),
+                    None => line,
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(rendered), editor_area);
     }
 
     // Place terminal cursor accurately when composer is focused

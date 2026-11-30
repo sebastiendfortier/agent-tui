@@ -454,6 +454,8 @@ pub enum DragTarget {
     InspectorDivider,
     /// Drag across the conversation to copy the selected text.
     ChatText,
+    /// Drag across the bottom composer to copy its text.
+    ComposerText,
 }
 
 /// Interactive hit-boxes recorded during rendering so mouse clicks & hover tooltips map cleanly.
@@ -462,6 +464,9 @@ pub struct HitRegions {
     pub sidebar_rect: Rect,
     pub chat_rect: Rect,
     pub composer_rect: Rect,
+    /// Text area inside the composer, above the pill toolbar.
+    pub composer_editor: Rect,
+    pub composer_line_text: Vec<(u16, u16, String)>,
     pub inspector_rect: Rect,
     pub left_divider_x: Option<u16>,
     pub right_divider_x: Option<u16>,
@@ -588,6 +593,9 @@ pub struct App {
     pub dragging: DragTarget,
     /// Screen cells `(anchor_x, anchor_y, current_x, current_y)` while selecting chat text.
     pub chat_select: Option<(u16, u16, u16, u16)>,
+    pub composer_select: Option<(u16, u16, u16, u16)>,
+    /// Text copied inside the app. Ctrl+V and right-click paste it into the composer.
+    pub clipboard: String,
     pub mouse_capture: bool,
     pub hover_pos: Option<(u16, u16)>,
     pub hits: HitRegions,
@@ -705,6 +713,8 @@ impl App {
             inspector_list_height: 8,
             dragging: DragTarget::None,
             chat_select: None,
+            composer_select: None,
+            clipboard: String::new(),
             mouse_capture: true,
             hover_pos: None,
             hits: HitRegions::default(),
@@ -871,7 +881,35 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
+        self.clipboard = text.clone();
         self.pending_actions.push(PendingAction::CopyText(text));
+    }
+
+    pub fn copy_composer_selection(&mut self) {
+        let Some((ax, ay, bx, by)) = self.composer_select else {
+            return;
+        };
+        let text = Self::chat_selection_text(&self.hits.composer_line_text, (ax, ay), (bx, by));
+        if text.trim().is_empty() {
+            return;
+        }
+        self.clipboard = text.clone();
+        self.pending_actions.push(PendingAction::CopyText(text));
+    }
+
+    pub fn paste_clipboard(&mut self) {
+        if self.clipboard.is_empty() {
+            self.toast("Nothing copied. Drag text in the conversation or composer first.");
+            return;
+        }
+        self.focus = FocusPane::Composer;
+        let text = self.clipboard.clone();
+        for ch in text.chars() {
+            if ch != '\r' {
+                self.insert_char(ch);
+            }
+        }
+        self.toast("Pasted into composer");
     }
 
     pub fn remove_workspace(&mut self, group_idx: usize) {
@@ -3875,6 +3913,17 @@ mod tests {
             saved, 0,
             "the open chat's session file must not appear as a second conversation"
         );
+    }
+
+    #[test]
+    fn paste_clipboard_inserts_copied_conversation_text_into_composer() {
+        let mut app = test_app();
+        app.clipboard = "from the conversation".into();
+        app.input = "Hello ".into();
+        app.cursor = app.input.len();
+        app.paste_clipboard();
+        assert_eq!(app.input, "Hello from the conversation");
+        assert_eq!(app.focus, FocusPane::Composer);
     }
 
     #[test]

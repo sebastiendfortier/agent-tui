@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.10] - 2026-11-30
+
+### Fixed
+- **Copy from the conversation into the composer**: Dragged text is kept in the app. `Ctrl+V` or right-click pastes it into the box at the bottom. Dragging in that box selects its text the same way.
+
 ## [0.1.9] - 2026-11-30
 
 ### Fixed
