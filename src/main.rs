@@ -451,6 +451,8 @@ async fn main() -> Result<()> {
                         None
                     };
                     let policy = caps.clamp_permission(app.permission_policy);
+                    let old_key = app.active_session_key.clone();
+                    let new_key = app.alloc_session_key();
                     match AgentHandle::spawn(
                         kind,
                         None,
@@ -459,13 +461,23 @@ async fn main() -> Result<()> {
                         model.as_deref(),
                         thinking.as_deref(),
                         policy,
-                        app.active_session_key.clone(),
+                        new_key.clone(),
                         event_tx.clone(),
                     )
                     .await
                     {
                         Ok((handle, bin)) => {
-                            clients.insert(app.active_session_key.clone(), handle);
+                            // Drop the previous CLI under its own key. Its exit event must
+                            // not be reported as the new agent dying.
+                            clients.remove(&old_key);
+                            if let Some(ls) =
+                                app.live_sessions.iter_mut().find(|s| s.key == old_key)
+                            {
+                                ls.key = new_key.clone();
+                                ls.backend = kind;
+                            }
+                            clients.insert(new_key.clone(), handle);
+                            app.active_session_key = new_key;
                             app.backend = kind;
                             app.pi_bin_label = bin.display().to_string();
                             app.active_backend_session_id = None;
@@ -473,13 +485,6 @@ async fn main() -> Result<()> {
                             app.sync_active_backend_capabilities();
                             if let Some(m) = app.models_for_backend(kind).first().cloned() {
                                 app.pi_state.model = Some(m);
-                            }
-                            if let Some(ls) = app
-                                .live_sessions
-                                .iter_mut()
-                                .find(|s| s.key == app.active_session_key)
-                            {
-                                ls.backend = kind;
                             }
                             app.toast(format!("Agent: {}", kind.label()));
                         }
@@ -2281,7 +2286,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 return;
             }
 
-            // Chat timeline clicks ([Copy] button or toggle thinking/tool cards)
+            // Chat timeline clicks ([Copy] button, toggle cards, or drag-to-select text)
             if contains(app.hits.chat_rect, x, y) {
                 app.focus = FocusPane::Chat;
                 if let Some(&(_, item_idx)) = app
@@ -2296,6 +2301,8 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                     }
                     return;
                 }
+                app.dragging = DragTarget::ChatText;
+                app.chat_select = Some((x, y, x, y));
                 if let Some(&(_, item_idx, is_thinking)) =
                     app.hits.chat_toggles.iter().find(|(ry, _, _)| *ry == y)
                 {
@@ -2355,9 +2362,18 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 let desired = y.saturating_sub(top);
                 app.inspector_list_height = desired.clamp(3, term_h.saturating_sub(10).max(4));
             }
+            DragTarget::ChatText => {
+                if let Some((ax, ay, _, _)) = app.chat_select {
+                    app.chat_select = Some((ax, ay, x, y));
+                }
+            }
             DragTarget::None => {}
         },
         MouseEventKind::Up(MouseButton::Left) => {
+            if app.dragging == DragTarget::ChatText {
+                app.copy_chat_selection();
+                app.chat_select = None;
+            }
             app.dragging = DragTarget::None;
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown

@@ -23,6 +23,7 @@ pub const ICON_UNREAD: &str = "★";
 pub const ICON_IDLE: &str = "·";
 pub const ICON_ARCHIVE: &str = "⊟";
 pub const ICON_MENU: &str = "⋮";
+pub const ICON_REMOVE: &str = "×";
 
 fn hit_rect(hover: Option<(u16, u16)>, r: Rect) -> bool {
     hover
@@ -238,26 +239,32 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     ICON_EXPANDED
                 };
+                let remove_btn = format!(" {ICON_REMOVE} ");
                 let add_btn = format!(" {ICON_PROJECT_ADD} ");
+                let remove_w = remove_btn.width();
                 let add_w = add_btn.width();
                 // Left prefix: " ▾ ◰ " = 5 cells
                 let prefix_w = 5;
-                let max_name = w.saturating_sub(prefix_w + add_w);
+                let max_name = w.saturating_sub(prefix_w + remove_w + add_w);
                 let name = truncate_chars(&g.label, max_name);
                 let bg = if is_selected || is_hovered {
                     Theme::selection_bg()
                 } else {
                     Theme::sidebar_bg()
                 };
-                let used = prefix_w + name.width() + add_w;
+                let used = prefix_w + name.width() + remove_w + add_w;
                 let pad = pad_to(w, used);
 
                 let add_x = list_rect.x + list_rect.width.saturating_sub(add_w as u16);
+                let remove_x = add_x.saturating_sub(remove_w as u16);
                 let add_rect = Rect::new(add_x, screen_y, add_w as u16, 1);
+                let remove_rect = Rect::new(remove_x, screen_y, remove_w as u16, 1);
                 let add_hovered = hit_rect(app.hover_pos, add_rect);
+                let remove_hovered = hit_rect(app.hover_pos, remove_rect);
                 app.hits
                     .sidebar_project_add_btns
                     .push((add_rect, *group_idx));
+                app.hits.sidebar_remove_btns.push((remove_rect, *group_idx));
 
                 Line::from(vec![
                     Span::styled(
@@ -276,6 +283,17 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(pad, Style::default().bg(bg)),
+                    Span::styled(
+                        remove_btn,
+                        Style::default()
+                            .fg(if remove_hovered {
+                                Theme::bg()
+                            } else {
+                                Theme::red()
+                            })
+                            .bg(if remove_hovered { Theme::red() } else { bg })
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(
                         add_btn,
                         Style::default()

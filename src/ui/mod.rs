@@ -659,6 +659,7 @@ mod tests {
             sidebar::ICON_IDLE,
             sidebar::ICON_ARCHIVE,
             sidebar::ICON_MENU,
+            sidebar::ICON_REMOVE,
         ];
         for icon in icons {
             assert_eq!(

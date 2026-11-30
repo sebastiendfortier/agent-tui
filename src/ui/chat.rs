@@ -298,10 +298,27 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
+    let select = app.chat_select;
     let visible: Vec<Line<'static>> = lines
         .into_iter()
         .skip(app.chat_scroll)
         .take(view_h)
+        .enumerate()
+        .map(|(offset, mut line)| {
+            let screen_y = inner.y + offset as u16;
+            let plain: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+            app.hits.chat_line_text.push((inner.x, screen_y, plain));
+            if let Some((ax, ay, bx, by)) = select {
+                let y0 = ay.min(by);
+                let y1 = ay.max(by);
+                if screen_y >= y0 && screen_y <= y1 && !(ax == bx && ay == by) {
+                    for span in &mut line.spans {
+                        span.style = span.style.bg(Theme::selection_bg());
+                    }
+                }
+            }
+            line
+        })
         .collect();
 
     frame.render_widget(Paragraph::new(visible), inner);

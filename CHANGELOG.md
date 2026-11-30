@@ -2,6 +2,13 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.6] - 2026-11-30
+
+### Fixed
+- **Switching agents no longer reports a false exit**: Replacing the CLI keeps the old process's shutdown off the new agent's session, so `agy` and `opencode` are not shown as `exited (None)` just because the previous agent stopped.
+- **Drag to copy conversation text**: With mouse capture on, drag across the conversation to highlight and copy the selected text.
+- **Remove a project from the sidebar**: Each project row has an `×` beside `+`. That removes the folder from the list and does not delete files.
+
 ## [0.1.5] - 2026-11-30
 
 ### Added

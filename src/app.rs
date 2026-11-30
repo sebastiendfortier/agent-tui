@@ -443,6 +443,8 @@ pub enum DragTarget {
     RightDivider,
     CenterDivider,
     InspectorDivider,
+    /// Drag across the conversation to copy the selected text.
+    ChatText,
 }
 
 /// Interactive hit-boxes recorded during rendering so mouse clicks & hover tooltips map cleanly.
@@ -467,6 +469,8 @@ pub struct HitRegions {
     pub conv_menu_rows: Vec<(u16, usize)>,
     pub chat_toggles: Vec<(u16, usize, bool)>,
     pub chat_copy_btns: Vec<(Rect, usize)>,
+    /// Visible conversation lines as `(screen_x, screen_y, plain text)`.
+    pub chat_line_text: Vec<(u16, u16, String)>,
     pub backend_pill: Rect,
     pub backend_badge: Rect,
     pub mode_pill: Rect,
@@ -572,6 +576,8 @@ pub struct App {
     pub composer_height: u16,
     pub inspector_list_height: u16,
     pub dragging: DragTarget,
+    /// Screen cells `(anchor_x, anchor_y, current_x, current_y)` while selecting chat text.
+    pub chat_select: Option<(u16, u16, u16, u16)>,
     pub mouse_capture: bool,
     pub hover_pos: Option<(u16, u16)>,
     pub hits: HitRegions,
@@ -688,6 +694,7 @@ impl App {
             composer_height: 6,
             inspector_list_height: 8,
             dragging: DragTarget::None,
+            chat_select: None,
             mouse_capture: true,
             hover_pos: None,
             hits: HitRegions::default(),
@@ -805,6 +812,56 @@ impl App {
             self.config.save();
         }
         self.refresh_sessions();
+    }
+
+    /// Plain text covered by a drag selection over rendered conversation lines.
+    /// `lines` entries are `(screen_x, screen_y, text)`. Points are screen cells.
+    pub fn chat_selection_text(
+        lines: &[(u16, u16, String)],
+        anchor: (u16, u16),
+        end: (u16, u16),
+    ) -> String {
+        let (ax, ay) = anchor;
+        let (bx, by) = end;
+        if ax == bx && ay == by {
+            return String::new();
+        }
+        let (y0, y1) = if ay <= by { (ay, by) } else { (by, ay) };
+        let top_is_anchor = ay < by || (ay == by && ax <= bx);
+        let (x_start, x_end) = if top_is_anchor { (ax, bx) } else { (bx, ax) };
+        let mut out = Vec::new();
+        for &(line_x, y, ref text) in lines {
+            if y < y0 || y > y1 {
+                continue;
+            }
+            let chars: Vec<char> = text.chars().collect();
+            let start = if y == y0 {
+                usize::from(x_start.saturating_sub(line_x)).min(chars.len())
+            } else {
+                0
+            };
+            let end = if y == y1 {
+                usize::from(x_end.saturating_sub(line_x))
+                    .saturating_add(1)
+                    .min(chars.len())
+            } else {
+                chars.len()
+            };
+            let end = end.max(start);
+            out.push(chars[start..end].iter().collect::<String>());
+        }
+        out.join("\n")
+    }
+
+    pub fn copy_chat_selection(&mut self) {
+        let Some((ax, ay, bx, by)) = self.chat_select else {
+            return;
+        };
+        let text = Self::chat_selection_text(&self.hits.chat_line_text, (ax, ay), (bx, by));
+        if text.trim().is_empty() {
+            return;
+        }
+        self.pending_actions.push(PendingAction::CopyText(text));
     }
 
     pub fn remove_workspace(&mut self, group_idx: usize) {
@@ -1627,6 +1684,9 @@ impl App {
         }
         if self.hits.chat_copy_btns.iter().any(|(r, _)| hit(*r)) {
             return Some("Copy message to local desktop clipboard (OSC 52)");
+        }
+        if hit(self.hits.chat_rect) {
+            return Some("Drag to select conversation text and copy it");
         }
         if self
             .hits
@@ -3602,6 +3662,25 @@ mod tests {
         assert_eq!(
             saved, 0,
             "the saved row is the same conversation as the live one"
+        );
+    }
+
+    #[test]
+    fn drag_selection_copies_only_the_covered_conversation_text() {
+        let lines = vec![
+            (2, 5, "hello world".to_string()),
+            (2, 6, "second line".to_string()),
+            (2, 7, "tail".to_string()),
+        ];
+        assert_eq!(
+            App::chat_selection_text(&lines, (2, 5), (2, 5)),
+            "",
+            "a click is not a selection"
+        );
+        assert_eq!(App::chat_selection_text(&lines, (2, 5), (6, 5)), "hello");
+        assert_eq!(
+            App::chat_selection_text(&lines, (4, 5), (3, 6)),
+            "llo world\nse"
         );
     }
 
