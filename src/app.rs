@@ -467,6 +467,8 @@ pub struct HitRegions {
     pub conv_menu_rows: Vec<(u16, usize)>,
     pub chat_toggles: Vec<(u16, usize, bool)>,
     pub chat_copy_btns: Vec<(Rect, usize)>,
+    pub backend_pill: Rect,
+    pub backend_badge: Rect,
     pub mode_pill: Rect,
     pub model_pill: Rect,
     pub thinking_pill: Rect,
@@ -540,6 +542,8 @@ pub enum PendingAction {
         worktree_path: Option<PathBuf>,
         model_id: Option<String>,
     },
+    /// Replace the CLI backing the conversation that is already on screen.
+    SwitchActiveBackend(BackendKind),
     Compact,
     RenameSession(String),
     RefreshState,
@@ -864,6 +868,23 @@ impl App {
         }
     }
 
+    /// Cycle the agent CLI for the open conversation (composer ◈ pill / top badge).
+    pub fn cycle_backend(&mut self) {
+        if self.available_backends.len() < 2 {
+            self.toast("No other agent CLI found");
+            return;
+        }
+        let next =
+            crate::backend::cycle_available_backend(self.backend, &self.available_backends, true);
+        if next == self.backend {
+            self.toast("No other agent CLI found");
+            return;
+        }
+        self.pending_actions
+            .push(PendingAction::SwitchActiveBackend(next));
+        self.toast(format!("Switching agent to {}", next.label()));
+    }
+
     pub fn cycle_mode(&mut self) {
         let caps = self.backend.capabilities();
         let next = caps.next_mode(self.agent_mode, true);
@@ -1152,6 +1173,18 @@ impl App {
         bg + usize::from(self.is_streaming)
     }
 
+    fn live_index_for_session(
+        &self,
+        session: &crate::pi::sessions::SessionSummary,
+    ) -> Option<usize> {
+        let path = session.path.display().to_string();
+        self.live_sessions.iter().position(|ls| {
+            (!session.id.is_empty() && ls.unified_id == session.id)
+                || ls.unified_id == path
+                || ls.backend_session_id.as_deref() == Some(path.as_str())
+        })
+    }
+
     /// Snapshot current active conversation into `live_sessions` so it keeps running in background.
     pub fn save_active_session(&mut self) {
         if self.items.is_empty() && !self.is_streaming {
@@ -1174,11 +1207,10 @@ impl App {
             .unwrap_or_else(|| format!("Live ({})", self.backend.badge()));
         let (group_cwd, worktree_path) = self.active_workspace_paths();
 
-        if let Some(existing) = self
-            .live_sessions
-            .iter_mut()
-            .find(|s| s.key == self.active_session_key)
-        {
+        if let Some(existing) = self.live_sessions.iter_mut().find(|s| {
+            s.key == self.active_session_key
+                || (!self.active_unified_id.is_empty() && s.unified_id == self.active_unified_id)
+        }) {
             if !existing.custom_title {
                 existing.title = title;
             }
@@ -1549,6 +1581,9 @@ impl App {
                 return Some("Drag up/down to resize File List vs Preview");
             }
         }
+        if hit(self.hits.backend_pill) || hit(self.hits.backend_badge) {
+            return Some("Click to switch the agent CLI for this conversation");
+        }
         if hit(self.hits.mode_pill) {
             return Some("Click or Shift+Tab to cycle Mode: Agent (full tools) / Plan / Ask");
         }
@@ -1753,15 +1788,25 @@ impl App {
         let filter = self.sidebar_filter.to_lowercase();
         for (gi, g) in self.workspaces.iter().enumerate() {
             let group_matches = filter.is_empty() || g.label.to_lowercase().contains(&filter);
+            let mut seen_live_ids: Vec<String> = Vec::new();
             let live_for_group: Vec<usize> = self
                 .live_sessions
                 .iter()
                 .enumerate()
                 .filter(|(_, ls)| {
-                    ls.cwd == g.cwd
+                    if !ls.unified_id.is_empty()
+                        && seen_live_ids.iter().any(|id| id == &ls.unified_id)
+                    {
+                        return false;
+                    }
+                    let show = ls.cwd == g.cwd
                         && (filter.is_empty()
                             || group_matches
-                            || ls.title.to_lowercase().contains(&filter))
+                            || ls.title.to_lowercase().contains(&filter));
+                    if show && !ls.unified_id.is_empty() {
+                        seen_live_ids.push(ls.unified_id.clone());
+                    }
+                    show
                 })
                 .map(|(li, _)| li)
                 .collect();
@@ -2275,6 +2320,15 @@ impl App {
                     .and_then(|g| g.sessions.get(session_idx))
                     .cloned()
                 {
+                    // Snapshot the conversation we're leaving before this row's
+                    // transcript replaces it. Otherwise every click inserts another
+                    // copy of the conversation that was just selected.
+                    self.save_active_session();
+                    self.persist_active_session();
+                    if let Some(idx) = self.live_index_for_session(&session) {
+                        self.switch_to_live_session(idx);
+                        return;
+                    }
                     if session.is_unified {
                         match session_store::load_session_file(&session.path) {
                             Ok(saved) => {
@@ -2348,7 +2402,12 @@ impl App {
                             .collect();
                         self.active_session_path = Some(session.path.clone());
                         self.active_worktree_repo = None;
-                        self.active_backend_session_id = None;
+                        self.active_unified_id = if session.id.is_empty() {
+                            session.path.display().to_string()
+                        } else {
+                            session.id.clone()
+                        };
+                        self.active_backend_session_id = Some(session.path.display().to_string());
                         self.cwd = session.cwd.clone();
                         self.chat_auto_scroll = true;
                         self.refresh_git_and_files();
@@ -3463,6 +3522,100 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn selecting_a_conversation_does_not_duplicate_it() {
+        let mut app = test_app();
+        app.active_session_key = "s1".into();
+        app.active_unified_id = "ut-current".into();
+        app.items.push(ChatItem::User {
+            text: "current task".into(),
+        });
+        let cwd = std::fs::canonicalize(&app.cwd).unwrap_or_else(|_| app.cwd.clone());
+        app.cwd = cwd.clone();
+        app.workspaces = vec![WorkspaceGroup {
+            cwd: cwd.clone(),
+            label: "proj".into(),
+            collapsed: false,
+            sessions: vec![crate::pi::sessions::SessionSummary {
+                id: "pi-sess-1".into(),
+                path: cwd.join("missing.jsonl"),
+                cwd: cwd.clone(),
+                title: "Fix the parser".into(),
+                modified: Utc::now(),
+                message_count: 1,
+                backend: BackendKind::Pi,
+                is_unified: false,
+                backend_session_id: None,
+                worktree_path: None,
+                model_id: None,
+            }],
+        }];
+
+        app.activate_sidebar_row(SidebarRow::Session {
+            group_idx: 0,
+            session_idx: 0,
+        });
+        let rows = app.visible_sidebar_rows();
+        let saved = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::Session { .. }))
+            .count();
+        let live = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::LiveSession { .. }))
+            .count();
+        assert_eq!(saved, 1, "saved conversation stays a single row");
+        assert_eq!(live, 1, "the conversation we left is snapshotted once");
+        assert_eq!(app.live_sessions[0].unified_id, "ut-current");
+
+        // The resume handler assigns a new key; the opened transcript keeps its own id.
+        app.active_session_key = "s2".into();
+        app.items = vec![ChatItem::User {
+            text: "Fix the parser".into(),
+        }];
+        app.active_unified_id = "pi-sess-1".into();
+        app.activate_sidebar_row(SidebarRow::Session {
+            group_idx: 0,
+            session_idx: 0,
+        });
+        app.activate_sidebar_row(SidebarRow::Session {
+            group_idx: 0,
+            session_idx: 0,
+        });
+
+        let parser_rows = app
+            .live_sessions
+            .iter()
+            .filter(|s| s.unified_id == "pi-sess-1")
+            .count();
+        assert_eq!(
+            parser_rows, 1,
+            "selecting again must not clone the conversation"
+        );
+        let rows = app.visible_sidebar_rows();
+        let saved = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::Session { .. }))
+            .count();
+        assert_eq!(
+            saved, 0,
+            "the saved row is the same conversation as the live one"
+        );
+    }
+
+    #[test]
+    fn cycle_backend_queues_switch_for_the_open_conversation() {
+        let mut app = test_app();
+        app.available_backends = vec![BackendKind::Pi, BackendKind::Agy];
+        app.backend = BackendKind::Pi;
+        app.pending_actions.clear();
+        app.cycle_backend();
+        assert!(matches!(
+            app.pending_actions.last(),
+            Some(PendingAction::SwitchActiveBackend(BackendKind::Agy))
+        ));
     }
 
     #[test]

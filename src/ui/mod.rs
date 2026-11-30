@@ -55,9 +55,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 }
 
 fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let backend_txt = format!(" ◈ {} ", app.backend.badge().to_uppercase());
+    app.hits.backend_badge = Rect::new(area.x, area.y, backend_txt.chars().count() as u16, 1);
     let mut spans = vec![
         Span::styled(
-            format!(" ◈ {} ", app.backend.badge().to_uppercase()),
+            backend_txt,
             Style::default()
                 .fg(Theme::bg())
                 .bg(Theme::accent())

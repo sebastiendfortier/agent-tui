@@ -1475,6 +1475,10 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 ),
                 ("Alt+M / F4 · Ctrl+T", "Model Picker / Cycle Thinking Level"),
                 (
+                    "Click ◈ agent",
+                    "Switch the agent CLI without leaving this conversation",
+                ),
+                (
                     "Alt+B / Ctrl+B · Ctrl+R",
                     "Toggle Sessions Sidebar / Diff & File Inspector",
                 ),

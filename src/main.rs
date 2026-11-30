@@ -399,8 +399,9 @@ async fn main() -> Result<()> {
                     worktree_path,
                     model_id,
                 } => {
-                    app.save_active_session();
-                    app.persist_active_session();
+                    // The conversation being left was snapshotted in `activate_sidebar_row`
+                    // before its transcript was replaced. Saving again here would store the
+                    // newly opened conversation under the previous key and duplicate the row.
                     let new_key = app.alloc_session_key();
                     let spawn_dir = worktree_path.filter(|p| p.is_dir()).unwrap_or(cwd);
                     let resume_arg = if is_unified {
@@ -430,6 +431,59 @@ async fn main() -> Result<()> {
                         Err(e) => {
                             app.toast(format!("Resume {} failed: {e}", target_backend.label()));
                         }
+                    }
+                }
+                PendingAction::SwitchActiveBackend(kind) => {
+                    let caps = kind.capabilities();
+                    let model = app
+                        .models_for_backend(kind)
+                        .first()
+                        .map(|m| m.id.clone())
+                        .filter(|id| !id.is_empty());
+                    let thinking = if caps.supports_thinking() {
+                        let level = app.pi_state.thinking_level.clone();
+                        if level.is_empty() {
+                            None
+                        } else {
+                            Some(level)
+                        }
+                    } else {
+                        None
+                    };
+                    let policy = caps.clamp_permission(app.permission_policy);
+                    match AgentHandle::spawn(
+                        kind,
+                        None,
+                        &app.cwd,
+                        None,
+                        model.as_deref(),
+                        thinking.as_deref(),
+                        policy,
+                        app.active_session_key.clone(),
+                        event_tx.clone(),
+                    )
+                    .await
+                    {
+                        Ok((handle, bin)) => {
+                            clients.insert(app.active_session_key.clone(), handle);
+                            app.backend = kind;
+                            app.pi_bin_label = bin.display().to_string();
+                            app.active_backend_session_id = None;
+                            app.permission_policy = policy;
+                            app.sync_active_backend_capabilities();
+                            if let Some(m) = app.models_for_backend(kind).first().cloned() {
+                                app.pi_state.model = Some(m);
+                            }
+                            if let Some(ls) = app
+                                .live_sessions
+                                .iter_mut()
+                                .find(|s| s.key == app.active_session_key)
+                            {
+                                ls.backend = kind;
+                            }
+                            app.toast(format!("Agent: {}", kind.label()));
+                        }
+                        Err(e) => app.toast(format!("Could not switch to {}: {e}", kind.label())),
                     }
                 }
                 PendingAction::Compact => {
@@ -2113,7 +2167,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 }
             }
 
-            // Composer toolbar pills
+            // Composer toolbar pills (and the top-bar agent badge, same hit rect)
+            if contains(app.hits.backend_pill, x, y) || contains(app.hits.backend_badge, x, y) {
+                app.cycle_backend();
+                return;
+            }
             if contains(app.hits.mode_pill, x, y) {
                 app.cycle_mode();
                 return;

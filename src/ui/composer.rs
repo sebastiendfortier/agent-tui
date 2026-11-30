@@ -96,6 +96,11 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
         AgentMode::Ask => Theme::accent_cyan(),
     };
 
+    let backend_txt = if app.available_backends.len() > 1 {
+        format!(" ◈ {} ", app.backend.badge())
+    } else {
+        format!(" {} ", app.backend.badge())
+    };
     let mode_txt = format!(" {} {} ", app.agent_mode.icon(), app.agent_mode.label());
     let model_txt = format!(" ❖ {} ", app.current_model_name());
     let show_think = caps.supports_thinking();
@@ -111,6 +116,10 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let mut x = area.x;
+    let backend_w = backend_txt.chars().count() as u16;
+    app.hits.backend_pill = Rect::new(x, area.y, backend_w, 1);
+    x += backend_w + 1;
+
     let mode_w = mode_txt.chars().count() as u16;
     app.hits.mode_pill = Rect::new(x, area.y, mode_w, 1);
     x += mode_w + 1;
@@ -135,6 +144,14 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
     let pad = send_x.saturating_sub(x) as usize;
 
     let mut spans = vec![
+        Span::styled(
+            backend_txt,
+            Style::default()
+                .fg(Theme::bg())
+                .bg(Theme::accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
         Span::styled(
             mode_txt,
             Style::default()

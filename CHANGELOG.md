@@ -2,6 +2,15 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.5] - 2026-11-30
+
+### Added
+- **Switch agent inside a conversation**: The top-bar badge and the composer ◈ pill cycle the CLI for the open conversation. The transcript stays on screen and the next prompt goes to the newly selected agent.
+
+### Fixed
+- **SSM shell stubs are real agents**: `agy`, `pi`, and `opencode` registered as lazy `r.load.dot` stubs in `~/.profile.d/interactive/conf.d` are resolved to their package binaries instead of being ignored because they are not on `PATH`.
+- **Selecting a conversation no longer duplicates it**: The conversation you leave is snapshotted before the selected transcript replaces it, and choosing the same conversation again reuses that row.
+
 ## [0.1.4] - 2026-11-27
 
 ### Added

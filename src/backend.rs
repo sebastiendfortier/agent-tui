@@ -4,10 +4,11 @@ use crate::pi::rpc::{find_pi_binary, is_shell_env_noise, ModelInfo, PiClient, Pi
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Mutex};
@@ -527,12 +528,13 @@ pub fn find_backend_binary(kind: BackendKind, explicit: Option<&Path>) -> Result
     }
 
     match kind {
-        BackendKind::Pi => find_pi_binary(None),
+        BackendKind::Pi => find_pi_binary(None).or_else(|_| {
+            find_in_path_or_extra(&["pi"]).context("Could not find `pi` on PATH or as a shell stub")
+        }),
         BackendKind::Agy => find_in_path_or_extra(&["agy-cli", "agy"])
-            .context("Could not find `agy-cli` or `agy` on PATH"),
-        BackendKind::OpenCode => {
-            find_in_path_or_extra(&["opencode"]).context("Could not find `opencode` on PATH")
-        }
+            .context("Could not find `agy-cli` or `agy` on PATH or as a shell stub"),
+        BackendKind::OpenCode => find_in_path_or_extra(&["opencode"])
+            .context("Could not find `opencode` on PATH or as a shell stub"),
         BackendKind::Cursor => find_user_or_path_bins(
             &["cursor-agent"],
             &[".local/bin/cursor-agent", ".local/bin/agent"],
@@ -565,7 +567,176 @@ fn find_in_path_or_extra(bins: &[&str]) -> Option<PathBuf> {
             }
         }
     }
+    // Shell functions such as SSM lazy stubs (`agy`, `pi`, `opencode`) are not
+    // on PATH. Resolve the package `bin/` they load.
+    for bin in bins {
+        if let Some(p) = shell_stub_binary(bin) {
+            return Some(p);
+        }
+    }
     None
+}
+
+/// Real executable behind a shell stub, if `~/.profile.d/interactive/conf.d/*.sh`
+/// registers one (SSM `r.load.dot` lazy commands).
+pub(crate) fn shell_stub_binary(name: &str) -> Option<PathBuf> {
+    shell_stub_index().get(name).cloned()
+}
+
+fn shell_stub_index() -> &'static HashMap<String, PathBuf> {
+    static INDEX: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        let Some(home) = dirs::home_dir() else {
+            return map;
+        };
+        let dir = home.join(".profile.d/interactive/conf.d");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return map;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sh") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (cmd, bin) in resolve_ssm_stub_bins(&text) {
+                map.entry(cmd).or_insert(bin);
+            }
+        }
+        map
+    })
+}
+
+/// Parse SSM-style lazy stubs and return `(command, executable)` pairs whose
+/// package `bin/` or `all/bin/` actually contains the command.
+pub(crate) fn resolve_ssm_stub_bins(src: &str) -> Vec<(String, PathBuf)> {
+    let mut vars: HashMap<String, String> = HashMap::new();
+    let mut loads: Vec<(String, String)> = Vec::new();
+    for raw in src.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = parse_double_quoted_assign(line) {
+            if name.starts_with('[') {
+                let cmd = name.trim_matches(|c| c == '[' || c == ']').to_string();
+                if !cmd.is_empty() {
+                    loads.push((cmd, value));
+                }
+            } else if is_shell_name(&name) {
+                vars.insert(name, expand_shell_vars(&value, &vars));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (cmd, load) in loads {
+        let expanded = expand_shell_vars(&load, &vars);
+        let Some(pkg) = r_load_dot_path(&expanded) else {
+            continue;
+        };
+        let pkg = PathBuf::from(pkg);
+        for candidate in [
+            pkg.join("bin").join(&cmd),
+            pkg.join("all").join("bin").join(&cmd),
+        ] {
+            if candidate.is_file() {
+                out.push((cmd, candidate));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_shell_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// `NAME="value"` or `[cmd]="value"`, with simple backslash escapes inside quotes.
+fn parse_double_quoted_assign(line: &str) -> Option<(String, String)> {
+    let eq = line.find('=')?;
+    let name = line[..eq].trim();
+    let mut rest = line[eq + 1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    rest = &rest[1..];
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(n) = chars.next() {
+                value.push(n);
+            }
+            continue;
+        }
+        if c == '"' {
+            return Some((name.to_string(), value));
+        }
+        value.push(c);
+    }
+    None
+}
+
+fn expand_shell_vars(input: &str, vars: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'{') {
+            chars.next();
+            let mut name = String::new();
+            for n in chars.by_ref() {
+                if n == '}' {
+                    break;
+                }
+                name.push(n);
+            }
+            if let Some(v) = vars.get(&name) {
+                out.push_str(v);
+            }
+            continue;
+        }
+        let mut name = String::new();
+        while let Some(n) = chars.peek().copied() {
+            if n == '_' || n.is_ascii_alphanumeric() {
+                name.push(n);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if name.is_empty() {
+            out.push('$');
+        } else if let Some(v) = vars.get(&name) {
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+fn r_load_dot_path(load: &str) -> Option<&str> {
+    let tokens: Vec<&str> = load.split_whitespace().collect();
+    let idx = tokens.iter().position(|t| *t == "r.load.dot")?;
+    let raw = tokens.get(idx + 1)?;
+    let path = raw.trim_matches(|c| c == '"' || c == '\'' || c == ';');
+    if path.is_empty() || path.starts_with('$') {
+        None
+    } else {
+        Some(path)
+    }
 }
 
 fn find_user_or_path_bins(bins: &[&str], home_rel: &[&str]) -> Option<PathBuf> {
@@ -2147,5 +2318,48 @@ mod tests {
         )
         .unwrap();
         assert!(!oc_no_think.contains(&"--thinking".to_string()));
+    }
+
+    #[test]
+    fn resolves_ssm_lazy_stubs_to_package_binaries() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-tui-stubs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pi_bin = root.join("pi-pkg/all/bin");
+        let agy_bin = root.join("agy-pkg/bin");
+        std::fs::create_dir_all(&pi_bin).unwrap();
+        std::fs::create_dir_all(&agy_bin).unwrap();
+        std::fs::write(pi_bin.join("pi"), "#!/bin/sh\n").unwrap();
+        std::fs::write(agy_bin.join("agy"), "#!/bin/sh\n").unwrap();
+        std::fs::write(agy_bin.join("agy-cli"), "#!/bin/sh\n").unwrap();
+
+        let src = format!(
+            r#"
+_SSM_PI="{pi}"
+_SSM_AGY="{agy}"
+_SSM=(
+    [pi]=". r.load.dot $_SSM_PI"
+    [agy]=". r.load.dot $_SSM_AGY"
+    [agy-cli]=". r.load.dot $_SSM_AGY"
+    [missing]=". r.load.dot /no/such/pkg"
+)
+"#,
+            pi = root.join("pi-pkg").display(),
+            agy = root.join("agy-pkg").display(),
+        );
+        let found = resolve_ssm_stub_bins(&src);
+        let pi = found.iter().find(|(c, _)| c == "pi").map(|(_, p)| p);
+        let agy = found.iter().find(|(c, _)| c == "agy").map(|(_, p)| p);
+        let agy_cli = found.iter().find(|(c, _)| c == "agy-cli").map(|(_, p)| p);
+        assert_eq!(pi, Some(&pi_bin.join("pi")));
+        assert_eq!(agy, Some(&agy_bin.join("agy")));
+        assert_eq!(agy_cli, Some(&agy_bin.join("agy-cli")));
+        assert!(!found.iter().any(|(c, _)| c == "missing"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
