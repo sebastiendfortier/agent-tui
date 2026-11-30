@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.9] - 2026-11-30
+
+### Fixed
+- **Staying in a conversation no longer adds another row**: The open chat and the session file Pi writes for it are the same conversation, so the sidebar keeps a single entry under the project.
+
 ## [0.1.8] - 2026-11-30
 
 ### Fixed

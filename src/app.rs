@@ -1292,6 +1292,7 @@ impl App {
             .unwrap_or_else(|| format!("Live ({})", self.backend.badge()));
         let (group_cwd, worktree_path) = self.active_workspace_paths();
 
+        let session_link = self.native_session_link();
         if let Some(existing) = self.live_sessions.iter_mut().find(|s| {
             s.key == self.active_session_key
                 || (!self.active_unified_id.is_empty() && s.unified_id == self.active_unified_id)
@@ -1302,7 +1303,7 @@ impl App {
             existing.cwd = group_cwd;
             existing.worktree_path = worktree_path;
             existing.backend = self.backend;
-            existing.backend_session_id = self.active_backend_session_id.clone();
+            existing.backend_session_id = session_link.clone();
             existing.unified_id = self.active_unified_id.clone();
             existing.items = self.items.clone();
             existing.is_streaming = self.is_streaming;
@@ -1324,7 +1325,7 @@ impl App {
                     cwd: group_cwd,
                     worktree_path,
                     backend: self.backend,
-                    backend_session_id: self.active_backend_session_id.clone(),
+                    backend_session_id: session_link,
                     unified_id: self.active_unified_id.clone(),
                     items: self.items.clone(),
                     is_streaming: self.is_streaming,
@@ -1334,6 +1335,80 @@ impl App {
                 },
             );
         }
+    }
+
+    /// Path or id that ties this open chat to the session file on disk.
+    fn native_session_link(&self) -> Option<String> {
+        self.active_backend_session_id
+            .clone()
+            .or_else(|| self.pi_state.session_file.clone())
+            .or_else(|| {
+                self.active_session_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            })
+            .or_else(|| {
+                if self.pi_state.session_id.is_empty() {
+                    None
+                } else {
+                    Some(self.pi_state.session_id.clone())
+                }
+            })
+    }
+
+    /// Remember the on-disk session and drop a provisional copy of the same chat.
+    fn link_open_session_to_disk(&mut self) {
+        let link = self.native_session_link();
+        if let Some(ls) = self
+            .live_sessions
+            .iter_mut()
+            .find(|s| s.key == self.active_session_key)
+        {
+            if link.is_some() {
+                ls.backend_session_id = link.clone();
+            }
+            if !self.pi_state.session_id.is_empty() {
+                ls.pi_state.session_id = self.pi_state.session_id.clone();
+            }
+            ls.pi_state.session_file = self.pi_state.session_file.clone();
+        }
+        // Pi writes its own jsonl. A unified file saved before that path existed
+        // is a second copy of this same conversation.
+        if self.backend == BackendKind::Pi
+            && self.active_session_path.is_some()
+            && self.active_unified_id.starts_with("ut-")
+        {
+            let path = session_store::unified_sessions_dir().join(format!(
+                "{}.json",
+                session_store::safe_session_filename(&self.active_unified_id)
+            ));
+            if path.is_file() {
+                let _ = session_store::archive_session_file(&path);
+                self.refresh_sessions();
+            }
+        }
+    }
+
+    /// The saved sidebar row is the same chat already open, so it must not be listed again.
+    fn saved_session_already_open(
+        &self,
+        group_cwd: &std::path::Path,
+        session_id: &str,
+        session_path: &std::path::Path,
+    ) -> bool {
+        let path = session_path.to_string_lossy();
+        self.live_sessions.iter().any(|ls| {
+            if ls.cwd != group_cwd {
+                return false;
+            }
+            if !session_id.is_empty()
+                && (ls.unified_id == session_id || ls.pi_state.session_id == session_id)
+            {
+                return true;
+            }
+            ls.backend_session_id.as_deref() == Some(path.as_ref())
+                || ls.pi_state.session_file.as_deref() == Some(path.as_ref())
+        })
     }
 
     fn active_workspace_paths(&self) -> (PathBuf, Option<PathBuf>) {
@@ -1903,13 +1978,8 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
-                    // Avoid showing a saved session twice if it is already in live_sessions
-                    let already_live = self.live_sessions.iter().any(|ls| {
-                        ls.cwd == g.cwd
-                            && ((!s.id.is_empty() && ls.unified_id == s.id)
-                                || ls.backend_session_id.as_deref()
-                                    == Some(s.path.to_string_lossy().as_ref()))
-                    });
+                    // Avoid showing a saved session twice if it is already the open chat
+                    let already_live = self.saved_session_already_open(&g.cwd, &s.id, &s.path);
                     !already_live
                         && (filter.is_empty()
                             || group_matches
@@ -1950,6 +2020,7 @@ impl App {
                     self.active_session_path = Some(PathBuf::from(sf));
                 }
                 self.pi_state = state;
+                self.link_open_session_to_disk();
             }
             RpcEvent::Models(models) => {
                 self.models_by_backend
@@ -3754,6 +3825,55 @@ mod tests {
         assert_eq!(
             App::chat_selection_text(&lines, (4, 5), (3, 6)),
             "llo world\nse"
+        );
+    }
+
+    #[test]
+    fn staying_in_a_conversation_does_not_list_its_session_file_again() {
+        let mut app = test_app();
+        let cwd = std::fs::canonicalize(&app.cwd).unwrap_or_else(|_| app.cwd.clone());
+        app.cwd = cwd.clone();
+        app.active_session_key = "s1".into();
+        app.active_unified_id = "ut-open".into();
+        let session_path = cwd.join("2026-session.jsonl");
+        app.active_session_path = Some(session_path.clone());
+        app.pi_state.session_file = Some(session_path.display().to_string());
+        app.pi_state.session_id = "pi-sess-open".into();
+        app.items.push(ChatItem::User {
+            text: "what model are you".into(),
+        });
+        app.save_active_session();
+        app.workspaces = vec![WorkspaceGroup {
+            cwd: cwd.clone(),
+            label: "agent-tui".into(),
+            collapsed: false,
+            sessions: vec![crate::pi::sessions::SessionSummary {
+                id: "pi-sess-open".into(),
+                path: session_path,
+                cwd: cwd.clone(),
+                title: "what model are you".into(),
+                modified: Utc::now(),
+                message_count: 2,
+                backend: BackendKind::Pi,
+                is_unified: false,
+                backend_session_id: None,
+                worktree_path: None,
+                model_id: None,
+            }],
+        }];
+        let rows = app.visible_sidebar_rows();
+        let live = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::LiveSession { .. }))
+            .count();
+        let saved = rows
+            .iter()
+            .filter(|r| matches!(r, SidebarRow::Session { .. }))
+            .count();
+        assert_eq!(live, 1);
+        assert_eq!(
+            saved, 0,
+            "the open chat's session file must not appear as a second conversation"
         );
     }
 
