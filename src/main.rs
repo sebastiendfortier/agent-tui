@@ -1224,20 +1224,45 @@ fn handle_inspector_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+fn snap_model_id(
+    ids: &[(BackendKind, Vec<String>)],
+    backend: BackendKind,
+    model_idx: usize,
+) -> String {
+    ids.iter()
+        .find(|(k, _)| *k == backend)
+        .and_then(|(_, list)| list.get(model_idx))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn model_id_snapshot(app: &App) -> Vec<(BackendKind, Vec<String>)> {
+    BackendKind::ALL
+        .into_iter()
+        .map(|k| {
+            (
+                k,
+                app.models_for_backend(k)
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 fn submit_new_agent_form(app: &mut App, form: app::NewAgentForm) {
     let caps = form.backend.capabilities();
     let backend_models = app.models_for_backend(form.backend);
     let model = backend_models.get(form.model_idx).cloned();
     let branch = form.branches.get(form.branch_idx).cloned();
-    let thinking = if caps.supports_thinking() {
-        caps.thinking_levels
-            .get(form.thinking_idx)
-            .copied()
-            .unwrap_or("off")
-            .to_string()
-    } else {
-        String::new()
-    };
+    let model_id = model.as_ref().map(|m| m.id.as_str()).unwrap_or("");
+    let think_levels = form.backend.thinking_levels_for(model_id);
+    let thinking = think_levels
+        .get(form.thinking_idx)
+        .copied()
+        .unwrap_or("")
+        .to_string();
     let target_dir = external::expand_tilde(&form.folder);
     if target_dir.exists() && !external::is_dir_writable(&target_dir) {
         app.toast(format!(
@@ -1311,6 +1336,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    let model_ids = model_id_snapshot(app);
     match &mut app.modal {
         ActiveModal::NewAgent(form) => match key.code {
             KeyCode::Down => form.field = (form.field + 1) % app::NewAgentForm::FIELD_COUNT,
@@ -1399,7 +1425,10 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     form.mode = form.backend.capabilities().next_mode(form.mode, false);
                 }
                 7 => {
-                    let levels = form.backend.capabilities().thinking_levels;
+                    let backend = form.backend;
+                    let idx = form.model_idx;
+                    let id = snap_model_id(&model_ids, backend, idx);
+                    let levels = backend.thinking_levels_for(&id);
                     if !levels.is_empty() {
                         form.thinking_idx = if form.thinking_idx == 0 {
                             levels.len() - 1
@@ -1458,7 +1487,10 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     form.mode = form.backend.capabilities().next_mode(form.mode, true);
                 }
                 7 => {
-                    let levels = form.backend.capabilities().thinking_levels;
+                    let backend = form.backend;
+                    let idx = form.model_idx;
+                    let id = snap_model_id(&model_ids, backend, idx);
+                    let levels = backend.thinking_levels_for(&id);
                     if !levels.is_empty() {
                         form.thinking_idx = (form.thinking_idx + 1) % levels.len();
                     }
@@ -1571,11 +1603,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 }
                 KeyCode::Enter => {
                     if let Some(m) = models.get(*selected).cloned() {
-                        app.toast(format!("Switching model -> {}", m.display_name()));
-                        app.pending_actions.push(PendingAction::SetModel {
-                            provider: m.provider,
-                            model_id: m.id,
-                        });
+                        app.apply_model_choice(m);
                     }
                     app.modal = ActiveModal::None;
                 }
@@ -1921,6 +1949,7 @@ fn contains(r: Rect, x: u16, y: u16) -> bool {
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
     let (x, y) = (mouse.column, mouse.row);
+    let model_ids = model_id_snapshot(app);
 
     match mouse.kind {
         MouseEventKind::Moved => {
@@ -1934,6 +1963,19 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if app.modal != ActiveModal::None {
+                if matches!(app.modal, ActiveModal::ModelPicker { .. }) {
+                    if let Some(&(_, idx)) = app.hits.model_rows.iter().find(|(ry, _)| *ry == y) {
+                        let models = app.models_for_backend(app.backend).to_vec();
+                        if let Some(m) = models.get(idx).cloned() {
+                            app.apply_model_choice(m);
+                        }
+                        app.modal = ActiveModal::None;
+                        return;
+                    }
+                    if contains(app.hits.modal_rect, x, y) {
+                        return;
+                    }
+                }
                 if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
                     if contains(app.hits.folder_browser_cancel_btn, x, y) {
                         let form = browser.return_form.clone();
@@ -2061,7 +2103,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                                 form.mode = form.backend.capabilities().next_mode(form.mode, true);
                             }
                             7 => {
-                                let levels = form.backend.capabilities().thinking_levels;
+                                let backend = form.backend;
+                                let idx = form.model_idx;
+                                let id = snap_model_id(&model_ids, backend, idx);
+                                let levels = backend.thinking_levels_for(&id);
                                 if !levels.is_empty() {
                                     form.thinking_idx = (form.thinking_idx + 1) % levels.len();
                                 }
@@ -2424,6 +2469,15 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
             }
         }
         MouseEventKind::ScrollUp => {
+            if matches!(app.modal, ActiveModal::ModelPicker { .. }) {
+                let len = app.models_for_backend(app.backend).len();
+                if let ActiveModal::ModelPicker { selected } = &mut app.modal {
+                    if len > 0 {
+                        *selected = selected.saturating_sub(1);
+                    }
+                }
+                return;
+            }
             if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
                 browser.selected = browser.selected.saturating_sub(2);
                 return;
@@ -2438,6 +2492,15 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
             }
         }
         MouseEventKind::ScrollDown => {
+            if matches!(app.modal, ActiveModal::ModelPicker { .. }) {
+                let len = app.models_for_backend(app.backend).len();
+                if let ActiveModal::ModelPicker { selected } = &mut app.modal {
+                    if len > 0 {
+                        *selected = (*selected + 1).min(len - 1);
+                    }
+                }
+                return;
+            }
             if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
                 let len = browser.filtered_entries().len();
                 if len > 0 {

@@ -90,11 +90,11 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     form.backend.permission_translation(form.permission_policy)
                 )
             };
-            let think_val = if !caps.supports_thinking() {
+            let think_levels = form.thinking_levels(&backend_models);
+            let think_val = if think_levels.is_empty() {
                 format!("({})", form.backend.thinking_unavailable_note())
             } else {
-                let lvl = caps
-                    .thinking_levels
+                let lvl = think_levels
                     .get(form.thinking_idx)
                     .copied()
                     .unwrap_or("off");
@@ -117,7 +117,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     format!("◀ {} {} ▶", form.mode.icon(), form.mode.label()),
                     caps.modes.len() > 1,
                 ),
-                ("Thinking", think_val, caps.supports_thinking()),
+                ("Thinking", think_val, !think_levels.is_empty()),
             ];
 
             let mut lines = vec![Line::from("")];
@@ -605,50 +605,53 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 let visible_h = inner.height.max(1) as usize;
                 let scroll = (*selected).saturating_sub(visible_h.saturating_sub(1));
-                models
+                let mut lines_acc = Vec::new();
+                for (offset, (i, m)) in models
                     .iter()
                     .enumerate()
                     .skip(scroll)
                     .take(visible_h)
-                    .map(|(i, m)| {
-                        let is_sel = i == *selected;
-                        let is_cur = m.id == cur_id;
-                        let bg = if is_sel {
-                            Theme::selection_bg()
-                        } else {
-                            Theme::card_bg()
-                        };
-                        let badge = if m.reasoning { " ⚡reasoning" } else { "" };
-                        let ctx = if m.context_window > 0 {
-                            format!(" {}k", m.context_window / 1000)
-                        } else {
-                            String::new()
-                        };
-                        Line::from(vec![
-                            Span::styled(
-                                if is_cur { " ● " } else { "   " },
-                                Style::default().fg(Theme::green()).bg(bg),
-                            ),
-                            Span::styled(
-                                format!("{:<22}", truncate_chars(m.display_name(), 22)),
-                                Style::default()
-                                    .fg(Theme::text())
-                                    .bg(bg)
-                                    .add_modifier(if is_sel {
-                                        Modifier::BOLD
-                                    } else {
-                                        Modifier::empty()
-                                    }),
-                            ),
-                            Span::styled(
-                                format!(" {} ", m.id),
-                                Style::default().fg(Theme::muted()).bg(bg),
-                            ),
-                            Span::styled(ctx, Style::default().fg(Theme::accent_cyan()).bg(bg)),
-                            Span::styled(badge, Style::default().fg(Theme::amber()).bg(bg)),
-                        ])
-                    })
-                    .collect()
+                    .enumerate()
+                {
+                    app.hits.model_rows.push((inner.y + offset as u16, i));
+                    let is_sel = i == *selected;
+                    let is_cur = m.id == cur_id;
+                    let bg = if is_sel {
+                        Theme::selection_bg()
+                    } else {
+                        Theme::card_bg()
+                    };
+                    let badge = if m.reasoning { " ⚡reasoning" } else { "" };
+                    let ctx = if m.context_window > 0 {
+                        format!(" {}k", m.context_window / 1000)
+                    } else {
+                        String::new()
+                    };
+                    lines_acc.push(Line::from(vec![
+                        Span::styled(
+                            if is_cur { " ● " } else { "   " },
+                            Style::default().fg(Theme::green()).bg(bg),
+                        ),
+                        Span::styled(
+                            format!("{:<28}", truncate_chars(m.display_name(), 28)),
+                            Style::default()
+                                .fg(Theme::text())
+                                .bg(bg)
+                                .add_modifier(if is_sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            format!(" {} ", m.id),
+                            Style::default().fg(Theme::muted()).bg(bg),
+                        ),
+                        Span::styled(ctx, Style::default().fg(Theme::accent_cyan()).bg(bg)),
+                        Span::styled(badge, Style::default().fg(Theme::amber()).bg(bg)),
+                    ]));
+                }
+                lines_acc
             };
 
             frame.render_widget(Paragraph::new(lines), inner);

@@ -4,7 +4,7 @@ use crate::pi::rpc::{find_pi_binary, is_shell_env_noise, ModelInfo, PiClient, Pi
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,6 +108,7 @@ impl BackendCapabilities {
             })
     }
 
+    #[allow(dead_code)]
     pub fn next_thinking(&self, current: &str, forward: bool) -> Option<&'static str> {
         if self.thinking_levels.is_empty() {
             return None;
@@ -295,6 +296,21 @@ impl BackendKind {
         }
     }
 
+    /// Thinking levels the active model actually accepts.
+    /// Qwen on iHub/SG rejects Pi's `minimal` and expects `low`, `medium`, or `high`.
+    pub fn thinking_levels_for(self, model_id: &str) -> &'static [&'static str] {
+        const QWEN: &[&str] = &["low", "medium", "high"];
+        const QWEN_WITH_OFF: &[&str] = &["off", "low", "medium", "high"];
+        if model_id.to_ascii_lowercase().contains("qwen") {
+            return match self {
+                Self::Pi => QWEN,
+                Self::OpenCode => QWEN_WITH_OFF,
+                _ => self.capabilities().thinking_levels,
+            };
+        }
+        self.capabilities().thinking_levels
+    }
+
     /// Short explanation shown when a backend encodes thinking in model IDs rather than a separate knob.
     pub fn thinking_unavailable_note(self) -> &'static str {
         match self {
@@ -443,6 +459,51 @@ pub fn parse_cursor_models_output(raw: &str) -> Vec<ModelInfo> {
     out
 }
 
+fn configured_opencode_model_ids(bin: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let config = std::env::var("OPENCODE_CONFIG")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            bin.parent()
+                .and_then(|p| p.parent())
+                .map(|root| root.join("share/opencode/opencode.json"))
+                .filter(|p| p.is_file())
+        });
+    let Some(path) = config else {
+        return ids;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return ids;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return ids;
+    };
+    let Some(providers) = value.get("providers").and_then(|p| p.as_object()) else {
+        return ids;
+    };
+    for (provider, body) in providers {
+        let Some(models) = body.get("models").and_then(|m| m.as_object()) else {
+            continue;
+        };
+        for model_id in models.keys() {
+            ids.insert(format!("{provider}/{model_id}"));
+        }
+    }
+    ids
+}
+
+/// Qwen on OpenCode takes effort as a model variant (`id#low`), not only the on/off flag.
+fn opencode_model_with_effort(model_id: &str, thinking: Option<&str>) -> String {
+    let base = model_id.split('#').next().unwrap_or(model_id);
+    let qwen = base.to_ascii_lowercase().contains("qwen");
+    match thinking {
+        Some(level @ ("low" | "medium" | "high")) if qwen => format!("{base}#{level}"),
+        _ => base.to_string(),
+    }
+}
+
 /// Discover models supported by a given backend CLI (blocking; call from `spawn_blocking`).
 pub fn discover_backend_models(kind: BackendKind) -> Vec<ModelInfo> {
     match kind {
@@ -483,12 +544,13 @@ pub fn discover_backend_models(kind: BackendKind) -> Vec<ModelInfo> {
         }
         BackendKind::OpenCode => {
             if let Ok(bin) = find_backend_binary(BackendKind::OpenCode, None) {
-                if let Ok(out) = std::process::Command::new(bin)
+                if let Ok(out) = std::process::Command::new(&bin)
                     .arg("models")
                     .stdin(Stdio::null())
                     .output()
                 {
                     if out.status.success() {
+                        let configured = configured_opencode_model_ids(&bin);
                         let mut list = Vec::new();
                         for line in String::from_utf8_lossy(&out.stdout).lines() {
                             let clean = strip_ansi_and_zw(line);
@@ -496,15 +558,34 @@ pub fn discover_backend_models(kind: BackendKind) -> Vec<ModelInfo> {
                             if t.is_empty() || is_shell_env_noise(t) || t.contains(' ') {
                                 continue;
                             }
+                            let wired = configured.is_empty() || configured.contains(t);
+                            let name = if wired {
+                                t.to_string()
+                            } else {
+                                format!("{t}  (not configured)")
+                            };
                             list.push(ModelInfo {
                                 id: t.to_string(),
-                                name: t.to_string(),
+                                name,
                                 provider: "opencode".to_string(),
-                                reasoning: true,
+                                reasoning: t.to_ascii_lowercase().contains("qwen")
+                                    || t.contains("think"),
                                 context_window: 0,
                                 max_tokens: 0,
                             });
                         }
+                        list.sort_by(|a, b| {
+                            (
+                                !configured.contains(&a.id),
+                                a.name.contains("not configured"),
+                                a.id.clone(),
+                            )
+                                .cmp(&(
+                                    !configured.contains(&b.id),
+                                    b.name.contains("not configured"),
+                                    b.id.clone(),
+                                ))
+                        });
                         if !list.is_empty() {
                             return list;
                         }
@@ -1254,13 +1335,25 @@ impl AcpClient {
     }
 
     pub async fn set_model(&self, model_id: &str) -> Result<()> {
-        let sid = self.session_id.lock().await.clone().unwrap_or_default();
+        let sid = self.wait_for_session_id().await?;
         self.send_rpc(
             "session/set_model",
             json!({ "sessionId": sid, "modelId": model_id }),
         )
         .await?;
         Ok(())
+    }
+
+    async fn wait_for_session_id(&self) -> Result<String> {
+        for _ in 0..40 {
+            if let Some(sid) = self.session_id.lock().await.clone() {
+                if !sid.is_empty() {
+                    return Ok(sid);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("Antigravity session is not ready yet; try selecting the model again")
     }
 
     pub async fn set_permission_policy(&self, policy: PermissionPolicy) {
@@ -1715,14 +1808,21 @@ pub fn build_stream_cli_args_with_options(
         }
         BackendKind::OpenCode => {
             args.extend(["run".into(), "--format".into(), "json".into()]);
-            if thinking != Some("off") {
-                args.push("--thinking".into());
-            }
             if policy == PermissionPolicy::FullAuto {
                 args.push("--auto".into());
             }
             if let Some(m) = model.filter(|m| !m.is_empty() && *m != "default") {
-                args.extend(["--model".into(), m.into()]);
+                let model_arg = opencode_model_with_effort(m, thinking);
+                let show_thinking = thinking != Some("off")
+                    || model_arg.contains("#low")
+                    || model_arg.contains("#medium")
+                    || model_arg.contains("#high");
+                if show_thinking {
+                    args.push("--thinking".into());
+                }
+                args.extend(["--model".into(), model_arg]);
+            } else if thinking != Some("off") {
+                args.push("--thinking".into());
             }
             if let Some(sid) = resume.filter(|s| !s.is_empty()) {
                 args.extend(["--session".into(), sid.into()]);
@@ -2318,6 +2418,29 @@ mod tests {
         )
         .unwrap();
         assert!(!oc_no_think.contains(&"--thinking".to_string()));
+
+        let qwen = build_stream_cli_args_with_options(
+            BackendKind::OpenCode,
+            PermissionPolicy::Ask,
+            AgentMode::Agent,
+            Some("medium"),
+            Some("ihub/ihub/qwen3.8-27b"),
+            None,
+            "hi",
+        )
+        .unwrap();
+        assert!(qwen.iter().any(|a| a == "ihub/ihub/qwen3.8-27b#medium"));
+        assert_eq!(
+            BackendKind::Pi.thinking_levels_for("ihub/qwen3.8-27b"),
+            &["low", "medium", "high"][..]
+        );
+        assert_eq!(
+            BackendKind::OpenCode.thinking_levels_for("ihub/sg/qwen3.8-27b"),
+            &["off", "low", "medium", "high"][..]
+        );
+        assert!(BackendKind::Pi
+            .thinking_levels_for("claude-sonnet")
+            .contains(&"minimal"));
     }
 
     #[test]

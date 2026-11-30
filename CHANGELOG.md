@@ -2,6 +2,12 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.8] - 2026-11-30
+
+### Fixed
+- **Click an iHub model to apply it**: The model list accepts a click and the mouse wheel, and the chosen model stays selected for Antigravity instead of only showing a toast.
+- **Qwen thinking levels**: Pi and OpenCode offer `low`, `medium`, and `high` for Qwen. `minimal` is no longer sent. OpenCode passes the level as a model variant (`…qwen3.8-27b#medium`). OpenCode models that are not in the local provider config are labeled `not configured`.
+
 ## [0.1.7] - 2026-11-30
 
 ### Fixed

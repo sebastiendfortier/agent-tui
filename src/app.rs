@@ -128,12 +128,21 @@ impl NewAgentForm {
         }
         self.permission_policy = caps.clamp_permission(self.permission_policy);
         self.mode = caps.clamp_mode(self.mode);
-        if caps.thinking_levels.is_empty() || self.thinking_idx >= caps.thinking_levels.len() {
-            self.thinking_idx = caps
-                .clamp_thinking("medium")
-                .and_then(|lvl| caps.thinking_levels.iter().position(|&t| t == lvl))
+        let levels = self.thinking_levels(models);
+        if levels.is_empty() || self.thinking_idx >= levels.len() {
+            self.thinking_idx = levels
+                .iter()
+                .position(|l| *l == "medium" || *l == "low")
                 .unwrap_or(0);
         }
+    }
+
+    pub fn thinking_levels(&self, models: &[ModelInfo]) -> &'static [&'static str] {
+        let id = models
+            .get(self.model_idx)
+            .map(|m| m.id.as_str())
+            .unwrap_or("");
+        self.backend.thinking_levels_for(id)
     }
 }
 
@@ -495,6 +504,7 @@ pub struct HitRegions {
     pub new_agent_browse_yazi: Rect,
     pub new_agent_start_btn: Rect,
     pub new_agent_field_rows: Vec<(u16, usize)>,
+    pub model_rows: Vec<(u16, usize)>,
     pub folder_browser_rows: Vec<(u16, usize)>,
     pub folder_browser_jumps: Vec<(Rect, PathBuf)>,
     pub folder_browser_up_btn: Rect,
@@ -910,7 +920,19 @@ impl App {
         let caps = self.backend.capabilities();
         self.permission_policy = caps.clamp_permission(self.permission_policy);
         self.agent_mode = caps.clamp_mode(self.agent_mode);
-        if let Some(lvl) = caps.clamp_thinking(&self.pi_state.thinking_level) {
+        let levels = self.active_thinking_levels();
+        if let Some(lvl) = levels
+            .iter()
+            .copied()
+            .find(|l| l.eq_ignore_ascii_case(&self.pi_state.thinking_level))
+            .or_else(|| {
+                levels
+                    .iter()
+                    .copied()
+                    .find(|l| *l == "medium" || *l == "low")
+            })
+            .or_else(|| levels.first().copied())
+        {
             self.pi_state.thinking_level = lvl.to_string();
         } else {
             self.pi_state.thinking_level.clear();
@@ -992,9 +1014,15 @@ impl App {
             .position(|m| m.id == cur_model)
             .unwrap_or(0);
         let cur_think = self.current_thinking_label();
-        let thinking_idx = caps
-            .clamp_thinking(cur_think)
-            .and_then(|lvl| caps.thinking_levels.iter().position(|&t| t == lvl))
+        let think_levels = initial_backend.thinking_levels_for(cur_model);
+        let thinking_idx = think_levels
+            .iter()
+            .position(|l| l.eq_ignore_ascii_case(cur_think))
+            .or_else(|| {
+                think_levels
+                    .iter()
+                    .position(|l| *l == "medium" || *l == "low")
+            })
             .unwrap_or(0);
 
         // Worktree is always ON in git repos regardless of backend
@@ -2779,23 +2807,21 @@ impl App {
         }
     }
 
-    pub fn cycle_thinking(&mut self) {
-        let caps = self.backend.capabilities();
-        let cur = self.current_thinking_label().to_string();
-        if let Some(next) = caps.next_thinking(&cur, true) {
-            self.set_thinking(next);
-        } else {
-            self.toast(format!(
-                "{}: thinking is {}",
-                self.backend.badge(),
-                self.backend.thinking_unavailable_note()
-            ));
-        }
+    fn active_model_id(&self) -> String {
+        self.pi_state
+            .model
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default()
     }
 
-    pub fn set_thinking(&mut self, level: &str) {
-        let caps = self.backend.capabilities();
-        if !caps.supports_thinking() {
+    pub fn active_thinking_levels(&self) -> &'static [&'static str] {
+        self.backend.thinking_levels_for(&self.active_model_id())
+    }
+
+    pub fn cycle_thinking(&mut self) {
+        let levels = self.active_thinking_levels();
+        if levels.is_empty() {
             self.toast(format!(
                 "{}: thinking is {}",
                 self.backend.badge(),
@@ -2803,15 +2829,30 @@ impl App {
             ));
             return;
         }
-        let Some(&valid) = caps
-            .thinking_levels
+        let cur = self.current_thinking_label();
+        let idx = levels
             .iter()
-            .find(|&&l| l.eq_ignore_ascii_case(level))
-        else {
+            .position(|l| l.eq_ignore_ascii_case(cur))
+            .unwrap_or(0);
+        let next = levels[(idx + 1) % levels.len()];
+        self.set_thinking(next);
+    }
+
+    pub fn set_thinking(&mut self, level: &str) {
+        let levels = self.active_thinking_levels();
+        if levels.is_empty() {
+            self.toast(format!(
+                "{}: thinking is {}",
+                self.backend.badge(),
+                self.backend.thinking_unavailable_note()
+            ));
+            return;
+        }
+        let Some(&valid) = levels.iter().find(|l| l.eq_ignore_ascii_case(level)) else {
             self.toast(format!(
                 "{} thinking levels: {}",
                 self.backend.badge(),
-                caps.thinking_levels.join(" | ")
+                levels.join(" | ")
             ));
             return;
         };
@@ -2819,6 +2860,38 @@ impl App {
         self.pending_actions
             .push(PendingAction::SetThinking(valid.to_string()));
         self.toast(format!("Thinking: {valid}"));
+    }
+
+    /// Apply a model from the picker and keep thinking inside what that model accepts.
+    pub fn apply_model_choice(&mut self, model: ModelInfo) {
+        let name = model.display_name().to_string();
+        self.pi_state.model = Some(model.clone());
+        self.pending_actions.push(PendingAction::SetModel {
+            provider: model.provider,
+            model_id: model.id.clone(),
+        });
+        let levels = self.backend.thinking_levels_for(&model.id);
+        if levels.is_empty() {
+            self.toast(format!("Model: {name}"));
+            return;
+        }
+        let cur = self.current_thinking_label().to_string();
+        if levels.iter().any(|l| l.eq_ignore_ascii_case(&cur)) {
+            self.toast(format!("Model: {name}"));
+            return;
+        }
+        let fallback = levels
+            .iter()
+            .copied()
+            .find(|l| *l == "medium" || *l == "low")
+            .unwrap_or(levels[0]);
+        self.pi_state.thinking_level = fallback.to_string();
+        self.pending_actions
+            .push(PendingAction::SetThinking(fallback.to_string()));
+        self.toast(format!(
+            "{name} accepts {}. Using {fallback}.",
+            levels.join(", ")
+        ));
     }
 
     pub fn toggle_all_thinking(&mut self) {
