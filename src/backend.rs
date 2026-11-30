@@ -223,7 +223,8 @@ impl BackendKind {
             },
             Self::Agy => BackendCapabilities {
                 permissions: ALL_PERMS,
-                modes: ALL_MODES,
+                // Antigravity sessions expose `auto` and `plan`. There is no `ask` mode.
+                modes: &[AgentMode::Agent, AgentMode::Plan],
                 // Effort is encoded directly in `agy-cli models` IDs (e.g. gemini-4-neon-high)
                 thinking_levels: &[],
                 supports_compact: false,
@@ -425,6 +426,24 @@ pub fn thought_levels_from_acp(val: &Value) -> Option<(Vec<String>, String)> {
         return Some((levels, current));
     }
     Some((Vec::new(), String::new()))
+}
+
+/// Current Antigravity session mode, when this message carries config options.
+pub fn agy_mode_from_acp(val: &Value) -> Option<String> {
+    let options = val
+        .get("result")
+        .and_then(|r| r.get("configOptions"))
+        .or_else(|| val.pointer("/params/update/configOptions"))?;
+    let arr = options.as_array()?;
+    for opt in arr {
+        if opt.get("id").and_then(|v| v.as_str()) == Some("mode") {
+            return opt
+                .get("currentValue")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+    }
+    None
 }
 
 /// Parse stdout of `agy-cli models` (`<id>\t<Display Name>` lines).
@@ -1142,8 +1161,17 @@ impl AgentHandle {
     }
 
     pub async fn set_mode(&self, mode: AgentMode) {
-        if let Self::StreamCli(c) = self {
-            c.set_mode(mode).await;
+        match self {
+            Self::StreamCli(c) => c.set_mode(mode).await,
+            Self::Acp(c) => {
+                if let Err(e) = c.set_mode(mode).await {
+                    let _ = c.event_tx.send((
+                        c.session_key.clone(),
+                        RpcEvent::Stderr(format!("Mode switch failed: {e}")),
+                    ));
+                }
+            }
+            Self::Pi(_) => {}
         }
     }
 
@@ -1286,6 +1314,9 @@ impl AcpClient {
                 if let Some((levels, current)) = thought_levels_from_acp(&val) {
                     let _ =
                         tx_bg.send((sk_bg.clone(), RpcEvent::ThoughtLevels { levels, current }));
+                }
+                if let Some(mode) = agy_mode_from_acp(&val) {
+                    let _ = tx_bg.send((sk_bg.clone(), RpcEvent::BackendMode(mode)));
                 }
                 // Handle bidirectional ACP permission requests
                 if let Some((req_id, tool_name, detail, allow_opt)) =
@@ -1437,6 +1468,32 @@ impl AcpClient {
             .event_tx
             .send((self.session_key.clone(), RpcEvent::AgentEnd));
         Ok(())
+    }
+
+    pub async fn set_mode(&self, mode: AgentMode) -> Result<()> {
+        let Some(value) = Self::agy_mode_id(mode) else {
+            return Ok(());
+        };
+        let sid = self.wait_for_session_id().await?;
+        self.send_rpc(
+            "session/set_config_option",
+            json!({
+                "sessionId": sid,
+                "configId": "mode",
+                "value": value
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Antigravity mode ids. `Ask` is not a session mode, so it is not sent.
+    pub fn agy_mode_id(mode: AgentMode) -> Option<&'static str> {
+        match mode {
+            AgentMode::Agent => Some("auto"),
+            AgentMode::Plan => Some("plan"),
+            AgentMode::Ask => None,
+        }
     }
 
     pub async fn set_thinking_level(&self, level: &str) -> Result<()> {
@@ -2592,6 +2649,15 @@ mod tests {
         let (levels, current) = thought_levels_from_acp(&agy_msg).unwrap();
         assert_eq!(levels, ["low", "medium", "high", "xhigh"]);
         assert_eq!(current, "high");
+        assert_eq!(AcpClient::agy_mode_id(AgentMode::Agent), Some("auto"));
+        assert_eq!(AcpClient::agy_mode_id(AgentMode::Plan), Some("plan"));
+        assert_eq!(AcpClient::agy_mode_id(AgentMode::Ask), None);
+        let mode_msg = json!({
+            "result": {
+                "configOptions": [{"id": "mode", "currentValue": "plan"}]
+            }
+        });
+        assert_eq!(agy_mode_from_acp(&mode_msg).as_deref(), Some("plan"));
         let qwen_msg = json!({
             "params": {
                 "update": {

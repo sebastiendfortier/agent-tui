@@ -1012,6 +1012,13 @@ impl App {
 
     pub fn cycle_mode(&mut self) {
         let caps = self.backend.capabilities();
+        if !caps.modes.contains(&self.agent_mode) {
+            let next = caps.modes.first().copied().unwrap_or(AgentMode::Agent);
+            self.agent_mode = next;
+            self.pending_actions.push(PendingAction::SetMode(next));
+            self.toast(format!("Mode: {}", next.label()));
+            return;
+        }
         let next = caps.next_mode(self.agent_mode, true);
         self.agent_mode = next;
         self.pending_actions.push(PendingAction::SetMode(next));
@@ -2147,6 +2154,12 @@ impl App {
                     self.pi_state.thinking_level.clear();
                 }
             }
+            RpcEvent::BackendMode(mode) => {
+                self.agent_mode = match mode.as_str() {
+                    "plan" => AgentMode::Plan,
+                    _ => AgentMode::Agent,
+                };
+            }
             RpcEvent::PermissionRequest {
                 request_id,
                 tool_name,
@@ -2477,15 +2490,21 @@ impl App {
             }
         }
 
-        // Prefix mode instruction when in Plan or Ask mode
-        let outbound = match self.agent_mode {
-            AgentMode::Agent => raw.clone(),
-            AgentMode::Plan => format!(
-                "[PLAN MODE — Do NOT modify files or run mutating commands. Inspect code and produce a clear step-by-step plan.]\n\n{raw}"
-            ),
-            AgentMode::Ask => format!(
-                "[ASK MODE — Answer concisely without modifying files.]\n\n{raw}"
-            ),
+        // Pi has no session mode, so Plan/Ask is an instruction on that prompt only.
+        // Other agents apply mode on the session or the next CLI invocation. Putting the
+        // banner in the transcript makes the model quote a mode the pill no longer shows.
+        let outbound = if self.backend == BackendKind::Pi {
+            match self.agent_mode {
+                AgentMode::Agent => raw.clone(),
+                AgentMode::Plan => format!(
+                    "[PLAN MODE — Do NOT modify files or run mutating commands. Inspect code and produce a clear step-by-step plan.]\n\n{raw}"
+                ),
+                AgentMode::Ask => format!(
+                    "[ASK MODE — Answer concisely without modifying files.]\n\n{raw}"
+                ),
+            }
+        } else {
+            raw.clone()
         };
 
         self.prompt_history.push(raw.clone());
@@ -3603,6 +3622,7 @@ mod tests {
     #[test]
     fn modes_prefix_prompts_and_slash_commands_dispatch() {
         let mut app = test_app();
+        app.backend = BackendKind::Pi;
         app.agent_mode = AgentMode::Plan;
         app.input = "design auth".into();
         app.submit_composer();
@@ -3614,6 +3634,27 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
+        // Antigravity applies mode on the session. The prompt must not carry a fake banner.
+        app.backend = BackendKind::Agy;
+        app.agent_mode = AgentMode::Ask;
+        app.is_streaming = false;
+        app.input = "what can you do".into();
+        app.submit_composer();
+        match app.pending_actions.pop() {
+            Some(PendingAction::SendPrompt(msg)) => {
+                assert_eq!(msg, "what can you do");
+                assert!(!msg.contains("ASK MODE"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        app.cycle_mode();
+        assert_eq!(
+            app.agent_mode,
+            AgentMode::Agent,
+            "Ask is not an Antigravity mode"
+        );
+
+        app.backend = BackendKind::Pi;
         // Steering while streaming
         app.is_streaming = true;
         app.agent_mode = AgentMode::Ask;

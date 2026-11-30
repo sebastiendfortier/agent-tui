@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.14] - 2026-11-30
+
+### Fixed
+- **The mode pill matches the Antigravity session.** Agent sets session mode `auto`, Plan sets `plan`. Ask is not offered, because Antigravity has no ask mode. The `[ASK MODE]` / `[PLAN MODE]` banner is no longer written into Antigravity, Claude, Codex, Cursor, or OpenCode prompts, so the model does not keep quoting a mode the pill has left.
+
 ## [0.1.13] - 2026-11-30
 
 ### Fixed

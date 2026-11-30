@@ -126,6 +126,8 @@ pub enum RpcEvent {
         levels: Vec<String>,
         current: String,
     },
+    /// Antigravity session mode id (`auto`, `plan`, `default`, `accept-edits`).
+    BackendMode(String),
     /// Interactive permission request from a bidirectional backend (e.g., ACP `session/request_permission`).
     PermissionRequest {
         request_id: Value,
