@@ -1,6 +1,6 @@
 [package]
 name = "agent-tui"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license = "LGPL-3.0-or-later"
 repository = "https://github.com/sebastiendfortier/agent-tui"

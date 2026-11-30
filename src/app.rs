@@ -618,6 +618,8 @@ pub struct App {
     pub permission_policy: PermissionPolicy,
     pub scheduler: Scheduler,
     pub is_streaming: bool,
+    /// This turn ran a tool that can change files. A read-only question must not refresh diffs.
+    pub turn_may_edit: bool,
     pub is_compacting: bool,
     pub total_tokens: TokenUsage,
     pub status_toast: Option<(String, Instant)>,
@@ -734,6 +736,7 @@ impl App {
             permission_policy: initial_policy,
             scheduler: Scheduler::default(),
             is_streaming: false,
+            turn_may_edit: false,
             is_compacting: false,
             total_tokens: TokenUsage::default(),
             status_toast: None,
@@ -2099,6 +2102,7 @@ impl App {
             }
             RpcEvent::AgentStart => {
                 self.is_streaming = true;
+                self.turn_may_edit = false;
                 self.chat_auto_scroll = true;
             }
             RpcEvent::AgentEnd => {
@@ -2117,7 +2121,10 @@ impl App {
                         "agent-tui: Turn finished in {label}"
                     )));
                 }
-                self.refresh_git_and_files();
+                if self.turn_may_edit {
+                    self.refresh_git_and_files();
+                }
+                self.turn_may_edit = false;
                 self.refresh_sessions();
                 self.pending_actions.push(PendingAction::RefreshState);
             }
@@ -2202,6 +2209,9 @@ impl App {
                 tool_name,
                 args,
             } => {
+                if tool_may_edit_files(&tool_name, &args) {
+                    self.turn_may_edit = true;
+                }
                 self.items.push(ChatItem::ToolCall {
                     id: tool_call_id,
                     name: tool_name,
@@ -2260,7 +2270,9 @@ impl App {
                         expanded: false,
                     });
                 }
-                self.refresh_git_and_files();
+                if self.turn_may_edit {
+                    self.refresh_git_and_files();
+                }
             }
             RpcEvent::CompactionStart => {
                 self.is_compacting = true;
@@ -3042,7 +3054,70 @@ impl App {
     }
 
     // --- Composer text editing + @file & /slash autocomplete ---
+}
 
+/// Whether a tool call can change files. Read-only lookups such as `env` must not.
+pub fn tool_may_edit_files(name: &str, args: &serde_json::Value) -> bool {
+    let n = name.to_ascii_lowercase();
+    match n.as_str() {
+        "read" | "grep" | "find" | "ls" | "glob" | "list" | "webfetch" | "web_fetch"
+        | "websearch" => false,
+        "bash" | "shell" | "exec" => {
+            !shell_command_is_read_only(args.get("command").and_then(|v| v.as_str()).unwrap_or(""))
+        }
+        _ => true,
+    }
+}
+
+fn shell_command_is_read_only(cmd: &str) -> bool {
+    let t = cmd.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.contains('>') || t.contains(">>") {
+        return false;
+    }
+    let head = t
+        .split(|c: char| c.is_whitespace() || c == '|' || c == ';' || c == '&')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('(');
+    let base = head.rsplit('/').next().unwrap_or(head);
+    if base == "git" {
+        let rest = t.trim_start_matches("git").trim();
+        let sub = rest.split_whitespace().next().unwrap_or("");
+        return matches!(
+            sub,
+            "status" | "diff" | "log" | "show" | "rev-parse" | "branch" | "ls-files"
+        );
+    }
+    matches!(
+        base,
+        "env"
+            | "printenv"
+            | "pwd"
+            | "ls"
+            | "cat"
+            | "head"
+            | "tail"
+            | "rg"
+            | "grep"
+            | "find"
+            | "which"
+            | "type"
+            | "whoami"
+            | "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "cut"
+    )
+}
+
+impl App {
     pub fn insert_char(&mut self, ch: char) {
         self.input.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
@@ -3913,6 +3988,49 @@ mod tests {
             saved, 0,
             "the open chat's session file must not appear as a second conversation"
         );
+    }
+
+    #[test]
+    fn asking_what_model_does_not_refresh_diffs() {
+        use serde_json::json;
+        assert!(!tool_may_edit_files(
+            "bash",
+            &json!({"command": "env | grep -i '^PI_' | sort"})
+        ));
+        assert!(!tool_may_edit_files("bash", &json!({"command": "echo hi"})));
+        assert!(tool_may_edit_files(
+            "bash",
+            &json!({"command": "echo hi > notes.txt"})
+        ));
+        assert!(tool_may_edit_files("edit", &json!({"path": "src/main.rs"})));
+
+        let mut app = test_app();
+        app.git.files.push(crate::git::DiffFile {
+            path: "already-dirty.rs".into(),
+            status: "M".into(),
+            staged: false,
+            unstaged: true,
+            added: 1,
+            removed: 0,
+            diff_lines: vec!["+x".into()],
+        });
+        app.handle_rpc_event(RpcEvent::AgentStart);
+        app.handle_rpc_event(RpcEvent::ToolStart {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            args: json!({"command": "env | grep -i '^PI_' | sort"}),
+        });
+        app.handle_rpc_event(RpcEvent::ToolEnd {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            output: "PI_MODEL=ihub/qwen3.8-27b\n".into(),
+            is_error: false,
+            duration_ms: Some(5),
+        });
+        app.handle_rpc_event(RpcEvent::AgentEnd);
+        assert_eq!(app.git.files.len(), 1);
+        assert_eq!(app.git.files[0].path, "already-dirty.rs");
+        assert!(!app.turn_may_edit);
     }
 
     #[test]

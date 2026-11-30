@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.11] - 2026-11-30
+
+### Fixed
+- **A read-only question no longer fills Diffs**: Asking something like "what model are you" only runs a lookup. The Diffs list refreshes when a turn can change files, not when it only reads the environment.
+
 ## [0.1.10] - 2026-11-30
 
 ### Fixed
