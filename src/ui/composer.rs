@@ -120,7 +120,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
-    let caps = app.backend.capabilities();
     let mode_color = match app.agent_mode {
         AgentMode::Agent => Theme::accent(),
         AgentMode::Plan => Theme::purple(),
@@ -134,7 +133,7 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let mode_txt = format!(" {} {} ", app.agent_mode.icon(), app.agent_mode.label());
     let model_txt = format!(" ❖ {} ", app.current_model_name());
-    let show_think = caps.supports_thinking();
+    let show_think = !app.active_thinking_levels().is_empty();
     let think_txt = if show_think {
         format!(" ⚡ {} ", app.current_thinking_label())
     } else {

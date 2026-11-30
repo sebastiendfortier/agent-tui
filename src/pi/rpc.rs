@@ -120,6 +120,12 @@ pub enum RpcEvent {
     },
     /// Native session/thread ID reported by non-Pi backends (`claude`, `codex`, `cursor`, `opencode`, `agy`).
     BackendSessionId(String),
+    /// Thinking effort reported by Antigravity (`session` config option `thought_level`).
+    /// An empty `levels` list means the current model does not offer it.
+    ThoughtLevels {
+        levels: Vec<String>,
+        current: String,
+    },
     /// Interactive permission request from a bidirectional backend (e.g., ACP `session/request_permission`).
     PermissionRequest {
         request_id: Value,

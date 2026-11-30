@@ -855,8 +855,14 @@ mod tests {
             if kind == BackendKind::Pi {
                 assert!(modal_screen.contains("not supported by pi"));
             }
-            if matches!(kind, BackendKind::Agy | BackendKind::Cursor) {
-                assert!(modal_screen.contains("set via model selection"));
+            if kind == BackendKind::Agy {
+                assert!(
+                    modal_screen.contains("◀ low ▶") || modal_screen.contains("◀ medium ▶"),
+                    "agy gemini models expose thought_level"
+                );
+            }
+            if kind == BackendKind::Cursor {
+                assert!(modal_screen.contains("set effort= in the model id"));
             }
 
             // Live UI check

@@ -620,6 +620,8 @@ pub struct App {
     pub is_streaming: bool,
     /// This turn ran a tool that can change files. A read-only question must not refresh diffs.
     pub turn_may_edit: bool,
+    /// Thinking levels the live Antigravity session currently offers. `None` until it reports.
+    pub agy_thought_levels: Option<Vec<String>>,
     pub is_compacting: bool,
     pub total_tokens: TokenUsage,
     pub status_toast: Option<(String, Instant)>,
@@ -737,6 +739,7 @@ impl App {
             scheduler: Scheduler::default(),
             is_streaming: false,
             turn_may_edit: false,
+            agy_thought_levels: None,
             is_compacting: false,
             total_tokens: TokenUsage::default(),
             status_toast: None,
@@ -964,15 +967,15 @@ impl App {
         let levels = self.active_thinking_levels();
         if let Some(lvl) = levels
             .iter()
-            .copied()
             .find(|l| l.eq_ignore_ascii_case(&self.pi_state.thinking_level))
+            .cloned()
             .or_else(|| {
                 levels
                     .iter()
-                    .copied()
-                    .find(|l| *l == "medium" || *l == "low")
+                    .find(|l| l.as_str() == "medium" || l.as_str() == "low")
+                    .cloned()
             })
-            .or_else(|| levels.first().copied())
+            .or_else(|| levels.first().cloned())
         {
             self.pi_state.thinking_level = lvl.to_string();
         } else {
@@ -2132,6 +2135,14 @@ impl App {
                 self.active_backend_session_id = Some(sid);
                 self.persist_active_session();
             }
+            RpcEvent::ThoughtLevels { levels, current } => {
+                self.agy_thought_levels = Some(levels);
+                if !current.is_empty() {
+                    self.pi_state.thinking_level = current;
+                } else if self.backend == BackendKind::Agy {
+                    self.pi_state.thinking_level.clear();
+                }
+            }
             RpcEvent::PermissionRequest {
                 request_id,
                 tool_name,
@@ -2936,8 +2947,17 @@ impl App {
             .unwrap_or_default()
     }
 
-    pub fn active_thinking_levels(&self) -> &'static [&'static str] {
-        self.backend.thinking_levels_for(&self.active_model_id())
+    pub fn active_thinking_levels(&self) -> Vec<String> {
+        if self.backend == BackendKind::Agy {
+            if let Some(levels) = &self.agy_thought_levels {
+                return levels.clone();
+            }
+        }
+        self.backend
+            .thinking_levels_for(&self.active_model_id())
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     }
 
     pub fn cycle_thinking(&mut self) {
@@ -2955,8 +2975,8 @@ impl App {
             .iter()
             .position(|l| l.eq_ignore_ascii_case(cur))
             .unwrap_or(0);
-        let next = levels[(idx + 1) % levels.len()];
-        self.set_thinking(next);
+        let next = levels[(idx + 1) % levels.len()].clone();
+        self.set_thinking(&next);
     }
 
     pub fn set_thinking(&mut self, level: &str) {
@@ -2969,7 +2989,11 @@ impl App {
             ));
             return;
         }
-        let Some(&valid) = levels.iter().find(|l| l.eq_ignore_ascii_case(level)) else {
+        let Some(valid) = levels
+            .iter()
+            .find(|l| l.eq_ignore_ascii_case(level))
+            .cloned()
+        else {
             self.toast(format!(
                 "{} thinking levels: {}",
                 self.backend.badge(),

@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.12] - 2026-11-30
+
+### Fixed
+- **Antigravity thinking effort**: The composer pill sets `thought_level` (`low`, `medium`, `high`, `xhigh`) when the selected model offers it. iHub Qwen and North Mini do not advertise a thinking level, so the pill stays hidden for those. Cursor still encodes effort inside the model id (`effort=high`). Claude, Codex, Pi, and OpenCode Qwen already had their own effort controls.
+
 ## [0.1.11] - 2026-11-30
 
 ### Fixed

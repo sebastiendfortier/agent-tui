@@ -320,6 +320,9 @@ async fn main() -> Result<()> {
                             app.active_backend_session_id = None;
                             app.active_session_key = new_key;
                             app.backend = target_backend;
+                            if target_backend == BackendKind::Agy {
+                                app.agy_thought_levels = None;
+                            }
                             app.pi_bin_label = new_bin.display().to_string();
                             app.active_worktree_repo = worktree_repo;
                             app.cwd = spawn_dir.clone();
@@ -424,6 +427,9 @@ async fn main() -> Result<()> {
                             clients.insert(new_key.clone(), new_handle);
                             app.active_session_key = new_key;
                             app.backend = target_backend;
+                            if target_backend == BackendKind::Agy {
+                                app.agy_thought_levels = None;
+                            }
                             app.pi_bin_label = new_bin.display().to_string();
                         }
                         Err(e) => {
@@ -477,6 +483,9 @@ async fn main() -> Result<()> {
                             clients.insert(new_key.clone(), handle);
                             app.active_session_key = new_key;
                             app.backend = kind;
+                            if kind == BackendKind::Agy {
+                                app.agy_thought_levels = None;
+                            }
                             app.pi_bin_label = bin.display().to_string();
                             app.active_backend_session_id = None;
                             app.permission_policy = policy;

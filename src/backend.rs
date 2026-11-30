@@ -301,6 +301,15 @@ impl BackendKind {
     pub fn thinking_levels_for(self, model_id: &str) -> &'static [&'static str] {
         const QWEN: &[&str] = &["low", "medium", "high"];
         const QWEN_WITH_OFF: &[&str] = &["off", "low", "medium", "high"];
+        const AGY: &[&str] = &["low", "medium", "high", "xhigh"];
+        if self == Self::Agy {
+            let id = model_id.to_ascii_lowercase();
+            // iHub Qwen and North Mini do not advertise `thought_level`.
+            if id.contains("qwen") || id.contains("north-mini") {
+                return &[];
+            }
+            return AGY;
+        }
         if model_id.to_ascii_lowercase().contains("qwen") {
             return match self {
                 Self::Pi => QWEN,
@@ -314,7 +323,8 @@ impl BackendKind {
     /// Short explanation shown when a backend encodes thinking in model IDs rather than a separate knob.
     pub fn thinking_unavailable_note(self) -> &'static str {
         match self {
-            Self::Agy | Self::Cursor => "set via model selection",
+            Self::Agy => "not offered for this model",
+            Self::Cursor => "set effort= in the model id",
             _ => "not supported",
         }
     }
@@ -372,6 +382,49 @@ fn strip_ansi_and_zw(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Pull Antigravity's `thought_level` select from a session result or config update.
+/// `None` means this message is not a config payload. `Some` with an empty list
+/// means the current model does not offer thinking effort.
+pub fn thought_levels_from_acp(val: &Value) -> Option<(Vec<String>, String)> {
+    let options = val
+        .get("result")
+        .and_then(|r| r.get("configOptions"))
+        .or_else(|| val.pointer("/params/update/configOptions"));
+    let is_config = val
+        .pointer("/params/update/sessionUpdate")
+        .and_then(|s| s.as_str())
+        == Some("config_option_update")
+        || val
+            .get("result")
+            .and_then(|r| r.get("configOptions"))
+            .is_some();
+    if !is_config {
+        return None;
+    }
+    let arr = options.and_then(|v| v.as_array())?;
+    for opt in arr {
+        if opt.get("id").and_then(|v| v.as_str()) != Some("thought_level") {
+            continue;
+        }
+        let current = opt
+            .get("currentValue")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let levels = opt
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| o.get("value").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some((levels, current));
+    }
+    Some((Vec::new(), String::new()))
 }
 
 /// Parse stdout of `agy-cli models` (`<id>\t<Display Name>` lines).
@@ -1032,7 +1085,7 @@ impl AgentHandle {
     pub async fn set_thinking_level(&self, level: &str) -> Result<()> {
         match self {
             Self::Pi(c) => c.set_thinking_level(level).await,
-            Self::Acp(_) => Ok(()),
+            Self::Acp(c) => c.set_thinking_level(level).await,
             Self::StreamCli(c) => {
                 c.set_thinking_level(level.to_string()).await;
                 Ok(())
@@ -1181,6 +1234,10 @@ impl AcpClient {
                             let _ = guard.flush().await;
                         }
                     }
+                }
+                if let Some((levels, current)) = thought_levels_from_acp(&val) {
+                    let _ =
+                        tx_bg.send((sk_bg.clone(), RpcEvent::ThoughtLevels { levels, current }));
                 }
                 // Handle bidirectional ACP permission requests
                 if let Some((req_id, tool_name, detail, allow_opt)) =
@@ -1331,6 +1388,20 @@ impl AcpClient {
         let _ = self
             .event_tx
             .send((self.session_key.clone(), RpcEvent::AgentEnd));
+        Ok(())
+    }
+
+    pub async fn set_thinking_level(&self, level: &str) -> Result<()> {
+        let sid = self.wait_for_session_id().await?;
+        self.send_rpc(
+            "session/set_config_option",
+            json!({
+                "sessionId": sid,
+                "configId": "thought_level",
+                "value": level
+            }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -2441,6 +2512,41 @@ mod tests {
         assert!(BackendKind::Pi
             .thinking_levels_for("claude-sonnet")
             .contains(&"minimal"));
+        assert_eq!(
+            BackendKind::Agy.thinking_levels_for("gemini-4-neon"),
+            &["low", "medium", "high", "xhigh"][..]
+        );
+        assert!(BackendKind::Agy
+            .thinking_levels_for("ihub/qwen3.8-27b")
+            .is_empty());
+
+        let agy_msg = json!({
+            "result": {
+                "configOptions": [{
+                    "id": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low"},
+                        {"value": "medium"},
+                        {"value": "high"},
+                        {"value": "xhigh"}
+                    ]
+                }]
+            }
+        });
+        let (levels, current) = thought_levels_from_acp(&agy_msg).unwrap();
+        assert_eq!(levels, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(current, "high");
+        let qwen_msg = json!({
+            "params": {
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{"id": "model", "currentValue": "ihub/qwen3.8-27b"}]
+                }
+            }
+        });
+        let (levels, _) = thought_levels_from_acp(&qwen_msg).unwrap();
+        assert!(levels.is_empty());
     }
 
     #[test]
