@@ -620,6 +620,7 @@ pub struct App {
     pub is_streaming: bool,
     /// This turn ran a tool that can change files. A read-only question must not refresh diffs.
     pub turn_may_edit: bool,
+    provisional_session_retired: bool,
     /// Thinking levels the live Antigravity session currently offers. `None` until it reports.
     pub agy_thought_levels: Option<Vec<String>>,
     pub is_compacting: bool,
@@ -739,6 +740,7 @@ impl App {
             scheduler: Scheduler::default(),
             is_streaming: false,
             turn_may_edit: false,
+            provisional_session_retired: false,
             agy_thought_levels: None,
             is_compacting: false,
             total_tokens: TokenUsage::default(),
@@ -1418,7 +1420,8 @@ impl App {
         }
         // Pi writes its own jsonl. A unified file saved before that path existed
         // is a second copy of this same conversation.
-        if self.backend == BackendKind::Pi
+        if !self.provisional_session_retired
+            && self.backend == BackendKind::Pi
             && self.active_session_path.is_some()
             && self.active_unified_id.starts_with("ut-")
         {
@@ -1428,6 +1431,7 @@ impl App {
             ));
             if path.is_file() {
                 let _ = session_store::archive_session_file(&path);
+                self.provisional_session_retired = true;
                 self.refresh_sessions();
             }
         }

@@ -294,7 +294,9 @@ async fn main() -> Result<()> {
                     let caps = target_backend.capabilities();
                     let clamped_policy = caps.clamp_permission(permission_policy);
                     let clamped_mode = caps.clamp_mode(mode);
-                    let thinking_arg = if caps.supports_thinking() && !thinking.is_empty() {
+                    let thinking_arg = if !thinking.is_empty()
+                        && (caps.supports_thinking() || target_backend == BackendKind::Agy)
+                    {
                         Some(thinking.as_str())
                     } else {
                         None
@@ -315,6 +317,11 @@ async fn main() -> Result<()> {
                     {
                         Ok((new_handle, new_bin)) => {
                             new_handle.set_mode(clamped_mode).await;
+                            if target_backend == BackendKind::Agy {
+                                if let Some(level) = thinking_arg {
+                                    let _ = new_handle.set_thinking_level(level).await;
+                                }
+                            }
                             clients.insert(new_key.clone(), new_handle);
                             app.active_unified_id = app.alloc_unified_id(&new_key);
                             app.active_backend_session_id = None;
@@ -471,6 +478,11 @@ async fn main() -> Result<()> {
                     .await
                     {
                         Ok((handle, bin)) => {
+                            if kind == BackendKind::Agy {
+                                if let Some(level) = thinking.as_deref() {
+                                    let _ = handle.set_thinking_level(level).await;
+                                }
+                            }
                             // Drop the previous CLI under its own key. Its exit event must
                             // not be reported as the new agent dying.
                             clients.remove(&old_key);

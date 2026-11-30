@@ -2,6 +2,13 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.13] - 2026-11-30
+
+### Fixed
+- **Antigravity thinking is applied when a conversation starts**, not only if you click the pill afterward.
+- **Antigravity model list no longer repeats one model per effort.** Gemini and Claude show once; low/medium/high/xhigh stay on the thinking pill. A one-off id such as `gpt-oss-120b-medium` stays as its own model.
+- **A Pi session file no longer triggers a sidebar refresh on every status update.**
+
 ## [0.1.12] - 2026-11-30
 
 ### Fixed

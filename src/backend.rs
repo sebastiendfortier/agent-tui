@@ -467,7 +467,55 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<ModelInfo> {
             }
         }
     }
+    collapse_agy_effort_variants(out)
+}
+
+/// `agy-cli models` lists one row per effort (`gemini-4-neon-high`). The session
+/// uses the base id and a separate thinking level, so keep one row per model.
+fn collapse_agy_effort_variants(models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    const SUFFIXES: &[&str] = &["-xhigh", "-high", "-medium", "-low"];
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for model in &models {
+        let base = effort_base(&model.id, SUFFIXES);
+        *counts.entry(base).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for model in models {
+        let base = effort_base(&model.id, SUFFIXES);
+        if counts.get(&base).copied().unwrap_or(0) < 2 {
+            out.push(model);
+            continue;
+        }
+        if !seen.insert(base.clone()) {
+            continue;
+        }
+        let name = strip_effort_label(&model.name);
+        out.push(ModelInfo {
+            id: base,
+            name,
+            ..model
+        });
+    }
     out
+}
+
+fn effort_base(id: &str, suffixes: &[&str]) -> String {
+    suffixes
+        .iter()
+        .find_map(|suffix| id.strip_suffix(suffix))
+        .unwrap_or(id)
+        .to_string()
+}
+
+fn strip_effort_label(name: &str) -> String {
+    const TAILS: &[&str] = &[" (XHigh)", " (Extra)", " (High)", " (Medium)", " (Low)"];
+    for tail in TAILS {
+        if let Some(stripped) = name.strip_suffix(tail) {
+            return stripped.to_string();
+        }
+    }
+    name.to_string()
 }
 
 /// Parse stdout of `cursor-agent --list-models` (`<id> - <Display Name>` lines).
@@ -2426,6 +2474,13 @@ mod tests {
         let agy_models = parse_agy_models_output(agy_raw);
         assert_eq!(agy_models.len(), 2);
         assert_eq!(agy_models[0].id, "gemini-4-neon-high");
+        let collapsed = parse_agy_models_output(
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-4-neon-high\tGemini 4 Neon (High)\ngpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n",
+        );
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].id, "gemini-4-neon");
+        assert_eq!(collapsed[0].name, "Gemini 4 Neon");
+        assert_eq!(collapsed[1].id, "gpt-oss-120b-medium");
         assert_eq!(agy_models[0].name, "Gemini 4 Neon (High)");
 
         // Parse cursor-agent --list-models output (strips zero-width chars & header)
