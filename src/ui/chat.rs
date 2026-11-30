@@ -12,6 +12,7 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
+use unicode_width::UnicodeWidthChar;
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == FocusPane::Chat;
@@ -304,20 +305,14 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         .skip(app.chat_scroll)
         .take(view_h)
         .enumerate()
-        .map(|(offset, mut line)| {
+        .map(|(offset, line)| {
             let screen_y = inner.y + offset as u16;
             let plain: String = line.spans.iter().map(|s| s.content.to_string()).collect();
             app.hits.chat_line_text.push((inner.x, screen_y, plain));
-            if let Some((ax, ay, bx, by)) = select {
-                let y0 = ay.min(by);
-                let y1 = ay.max(by);
-                if screen_y >= y0 && screen_y <= y1 && !(ax == bx && ay == by) {
-                    for span in &mut line.spans {
-                        span.style = span.style.bg(Theme::selection_bg());
-                    }
-                }
+            match select {
+                Some(sel) => highlight_line(line, inner.x, screen_y, sel),
+                None => line,
             }
-            line
         })
         .collect();
 
@@ -418,6 +413,70 @@ fn render_welcome(frame: &mut Frame, app: &App, area: Rect) {
     ];
 
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Paint the dragged range with a solid accent background so it reads as a text selection.
+fn highlight_line(
+    line: Line<'static>,
+    origin_x: u16,
+    y: u16,
+    sel: (u16, u16, u16, u16),
+) -> Line<'static> {
+    let (ax, ay, bx, by) = sel;
+    if ax == bx && ay == by {
+        return line;
+    }
+    let y0 = ay.min(by);
+    let y1 = ay.max(by);
+    if y < y0 || y > y1 {
+        return line;
+    }
+    let forward = ay < by || (ay == by && ax <= bx);
+    let (x0, x1) = if forward { (ax, bx) } else { (bx, ax) };
+    let start = if y == y0 {
+        x0.saturating_sub(origin_x)
+    } else {
+        0
+    };
+    let end = if y == y1 {
+        x1.saturating_sub(origin_x).saturating_add(1)
+    } else {
+        u16::MAX
+    };
+
+    let mut col: u16 = 0;
+    let mut out: Vec<Span<'static>> = Vec::new();
+    for span in line.spans {
+        let style = span.style;
+        let mut buf = String::new();
+        let mut buf_on = false;
+        let flush = |buf: &mut String, on: bool, style: Style, out: &mut Vec<Span<'static>>| {
+            if buf.is_empty() {
+                return;
+            }
+            let painted = if on {
+                style
+                    .fg(Theme::bg())
+                    .bg(Theme::accent())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                style
+            };
+            out.push(Span::styled(std::mem::take(buf), painted));
+        };
+        for ch in span.content.chars() {
+            let width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1) as u16;
+            let on = col >= start && col < end;
+            if !buf.is_empty() && on != buf_on {
+                flush(&mut buf, buf_on, style, &mut out);
+            }
+            buf_on = on;
+            buf.push(ch);
+            col = col.saturating_add(width);
+        }
+        flush(&mut buf, buf_on, style, &mut out);
+    }
+    Line::from(out)
 }
 
 fn summarize_tool(name: &str, args: &Value) -> (&'static str, String) {

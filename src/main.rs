@@ -801,6 +801,13 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             return;
         }
         KeyCode::Esc => {
+            if app.chat_select.is_some()
+                && app.completion_items.is_empty()
+                && !app.sidebar_filtering
+            {
+                app.chat_select = None;
+                return;
+            }
             if !app.completion_items.is_empty() {
                 app.completion_items.clear();
                 app.completion_trigger = None;
@@ -1918,6 +1925,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
     match mouse.kind {
         MouseEventKind::Moved => {
             app.hover_pos = Some((x, y));
+            // Some terminals report a held-button drag as motion instead of Drag.
+            if app.dragging == DragTarget::ChatText {
+                if let Some((ax, ay, _, _)) = app.chat_select {
+                    app.chat_select = Some((ax, ay, x, y));
+                }
+            }
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if app.modal != ActiveModal::None {
@@ -2371,8 +2384,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
         },
         MouseEventKind::Up(MouseButton::Left) => {
             if app.dragging == DragTarget::ChatText {
+                // Release is the end of the selection even when no Drag events arrived.
+                if let Some((ax, ay, _, _)) = app.chat_select {
+                    app.chat_select = Some((ax, ay, x, y));
+                }
                 app.copy_chat_selection();
-                app.chat_select = None;
             }
             app.dragging = DragTarget::None;
         }

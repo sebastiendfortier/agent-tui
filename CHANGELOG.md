@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.7] - 2026-11-30
+
+### Fixed
+- **Conversation text selection stays on screen**: Dragging in the conversation highlights the dragged characters with a solid accent background, including when the terminal only reports the press and the release. The highlight remains after you let go. `Esc` clears it.
+
 ## [0.1.6] - 2026-11-30
 
 ### Fixed
