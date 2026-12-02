@@ -1463,6 +1463,100 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
             frame.render_widget(Paragraph::new(lines), inner);
         }
 
+        ActiveModal::Checkpoints { selected } => {
+            let popup = centered_rect(area, 76, (app.checkpoints.len() as u16 + 5).clamp(8, 22));
+            app.hits.modal_rect = popup;
+            frame.render_widget(Clear, popup);
+
+            let block = Block::default()
+                .title(Span::styled(
+                    " Rewind to Turn Checkpoint (Enter: restore · Esc: close) ",
+                    Style::default()
+                        .fg(Theme::amber())
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Theme::border_active()))
+                .style(Style::default().bg(Theme::card_bg()));
+
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let lines: Vec<Line<'static>> = if app.checkpoints.is_empty() {
+                vec![Line::from(Span::styled(
+                    "  No checkpoints recorded yet.",
+                    Style::default().fg(Theme::muted()),
+                ))]
+            } else {
+                let visible_h = inner.height.max(1) as usize;
+                let sel_clamped = (*selected).min(app.checkpoints.len().saturating_sub(1));
+                let scroll = sel_clamped.saturating_sub(visible_h.saturating_sub(1));
+                let max_prompt = inner.width.saturating_sub(32) as usize;
+                let mut acc = Vec::new();
+                for (row_offset, (i, cp)) in app
+                    .checkpoints
+                    .iter()
+                    .enumerate()
+                    .skip(scroll)
+                    .take(visible_h)
+                    .enumerate()
+                {
+                    app.hits
+                        .checkpoint_rows
+                        .push((inner.y + row_offset as u16, i));
+                    let is_sel = i == sel_clamped;
+                    let bg = if is_sel {
+                        Theme::selection_bg()
+                    } else {
+                        Theme::card_bg()
+                    };
+                    let scope = if cp.tree_oid.is_some() {
+                        "[files+chat]"
+                    } else {
+                        "[chat only]"
+                    };
+                    acc.push(Line::from(vec![
+                        Span::styled(
+                            if is_sel { " ▸ " } else { "   " },
+                            Style::default().fg(Theme::amber()).bg(bg),
+                        ),
+                        Span::styled(
+                            format!("#{} {} ", cp.id, cp.timestamp),
+                            Style::default().fg(Theme::accent_cyan()).bg(bg),
+                        ),
+                        Span::styled(
+                            format!(
+                                "{:<width$}",
+                                truncate_chars(&cp.prompt_preview, max_prompt),
+                                width = max_prompt
+                            ),
+                            Style::default()
+                                .fg(Theme::text())
+                                .bg(bg)
+                                .add_modifier(if is_sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            format!(" {scope}"),
+                            Style::default()
+                                .fg(if cp.tree_oid.is_some() {
+                                    Theme::green()
+                                } else {
+                                    Theme::muted()
+                                })
+                                .bg(bg),
+                        ),
+                    ]));
+                }
+                acc
+            };
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+
         ActiveModal::Help => {
             let popup = centered_rect(area, 70, 24);
             app.hits.modal_rect = popup;

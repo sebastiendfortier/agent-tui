@@ -55,11 +55,24 @@ pub fn generate_rich_preview(
         }
     }
 
-    // 2. Tabular data -> duckdb
-    if matches!(ext.as_str(), "csv" | "tsv" | "parquet") && tools.duckdb {
-        let escaped = full.display().to_string().replace('\'', "''");
-        let sql = format!("SELECT * FROM read_auto('{escaped}') LIMIT 40;");
-        if let Ok(out) = Command::new("duckdb").args(["-box", "-c", &sql]).output() {
+    // 2. Tabular / DB / JSON data -> duckdb
+    if matches!(
+        ext.as_str(),
+        "csv" | "tsv" | "parquet" | "json" | "xlsx" | "db" | "duckdb"
+    ) && tools.duckdb
+    {
+        let out = if matches!(ext.as_str(), "db" | "duckdb") {
+            Command::new("duckdb")
+                .args(["-readonly", "-box"])
+                .arg(&full)
+                .args(["-c", "SHOW TABLES;"])
+                .output()
+        } else {
+            let escaped = full.display().to_string().replace('\'', "''");
+            let sql = format!("SELECT * FROM read_auto('{escaped}') LIMIT 40;");
+            Command::new("duckdb").args(["-box", "-c", &sql]).output()
+        };
+        if let Ok(out) = out {
             if out.status.success() && !out.stdout.is_empty() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let lines: Vec<Line<'static>> = text
@@ -81,7 +94,7 @@ pub fn generate_rich_preview(
     if matches!(ext.as_str(), "md" | "markdown") {
         if tools.lume {
             if let Ok(out) = Command::new("lume")
-                .args(["--ansi", "--width", &w.to_string()])
+                .args(["-p", "--ansi", "--width", &w.to_string()])
                 .arg(&full)
                 .output()
             {
@@ -105,6 +118,44 @@ pub fn generate_rich_preview(
                     }
                 }
             }
+        }
+    }
+
+    // 3.5. PDF page 1 -> pdftoppm + chafa
+    if ext == "pdf" && tools.chafa && crate::external::has_cmd("pdftoppm") {
+        let prefix = std::env::temp_dir().join(format!("agent-tui-pdf-{}", std::process::id()));
+        let png_path =
+            std::env::temp_dir().join(format!("agent-tui-pdf-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&png_path);
+        let ok = Command::new("pdftoppm")
+            .args(["-png", "-singlefile", "-f", "1", "-l", "1", "-r", "100"])
+            .arg(&full)
+            .arg(&prefix)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok && png_path.is_file() {
+            let rendered = Command::new("chafa")
+                .args([
+                    "--format",
+                    "symbols",
+                    "--symbols",
+                    "half",
+                    "--size",
+                    &format!("{w}x{h}"),
+                ])
+                .arg(&png_path)
+                .output();
+            let _ = std::fs::remove_file(&png_path);
+            if let Ok(out) = rendered {
+                if out.status.success() && !out.stdout.is_empty() {
+                    if let Some(lines) = ansi_bytes_to_lines(&out.stdout) {
+                        return ("pdf+chafa".to_string(), lines);
+                    }
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&png_path);
         }
     }
 

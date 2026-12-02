@@ -288,6 +288,10 @@ async fn main() -> Result<()> {
                             app.active_session_path = None;
                             app.active_unified_id = app.alloc_unified_id(&new_key);
                             app.active_backend_session_id = None;
+                            app.backend_sessions.clear();
+                            app.last_backend_item_idx.clear();
+                            app.pending_handoff = None;
+                            app.checkpoints.clear();
                             app.active_session_key = new_key;
                             app.permission_policy = clamped_policy;
                             app.agent_mode = clamped_mode;
@@ -368,6 +372,10 @@ async fn main() -> Result<()> {
                             clients.insert(new_key.clone(), new_handle);
                             app.active_unified_id = app.alloc_unified_id(&new_key);
                             app.active_backend_session_id = None;
+                            app.backend_sessions.clear();
+                            app.last_backend_item_idx.clear();
+                            app.pending_handoff = None;
+                            app.checkpoints.clear();
                             app.active_session_key = new_key;
                             app.backend = target_backend;
                             app.agy_thought_levels = None;
@@ -456,6 +464,9 @@ async fn main() -> Result<()> {
                             .await;
                     }
                 }
+                PendingAction::RewindCheckpoint(idx) => {
+                    app.rewind_to_checkpoint(idx);
+                }
                 PendingAction::Notify(msg) => {
                     let _ = external::send_terminal_notification(&msg);
                 }
@@ -507,6 +518,10 @@ async fn main() -> Result<()> {
                             app.is_streaming = false;
                             app.agy_thought_levels = None;
                             app.pi_commands.clear();
+                            app.backend_sessions.clear();
+                            app.last_backend_item_idx.clear();
+                            app.pending_handoff = None;
+                            app.checkpoints.clear();
                             app.permission_policy = clamped_policy;
                             app.agent_mode = clamped_mode;
                             app.pi_bin_label = new_bin.display().to_string();
@@ -518,6 +533,18 @@ async fn main() -> Result<()> {
                     }
                 }
                 PendingAction::SwitchActiveBackend(kind) => {
+                    let old_backend = app.backend;
+                    if let Some(ref sid) = app.active_backend_session_id {
+                        app.backend_sessions.insert(old_backend, sid.clone());
+                    }
+                    app.last_backend_item_idx
+                        .insert(old_backend, app.items.len());
+                    let resume_sid = app.backend_sessions.get(&kind).cloned();
+                    let from_idx = if resume_sid.is_some() {
+                        app.last_backend_item_idx.get(&kind).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let caps = kind.capabilities();
                     let first_model = app.models_for_backend(kind).first().cloned();
                     let model = first_model
@@ -550,7 +577,7 @@ async fn main() -> Result<()> {
                         kind,
                         None,
                         &app.cwd,
-                        None,
+                        resume_sid.as_deref(),
                         model.as_deref(),
                         thinking.as_deref(),
                         mode,
@@ -582,7 +609,7 @@ async fn main() -> Result<()> {
                             app.active_session_path = None;
                             app.provisional_session_retired = false;
                             app.pi_bin_label = bin.display().to_string();
-                            app.active_backend_session_id = None;
+                            app.active_backend_session_id = resume_sid;
                             app.permission_policy = policy;
                             app.agent_mode = mode;
                             // Set new model BEFORE sync_active_backend_capabilities so thinking
@@ -591,6 +618,25 @@ async fn main() -> Result<()> {
                             app.pi_state.session_id.clear();
                             app.pi_state.session_file = None;
                             app.sync_active_backend_capabilities();
+                            let delta_count = app.items[from_idx.min(app.items.len())..]
+                                .iter()
+                                .filter(|it| !matches!(it, app::ChatItem::System { .. }))
+                                .count();
+                            if delta_count > 0 {
+                                app.pending_handoff = Some(app::HandoffContext {
+                                    from_backend: old_backend,
+                                    from_item_idx: from_idx,
+                                });
+                                app.items.push(app::ChatItem::System {
+                                    text: format!(
+                                        "── Switched {} → {} (carrying over {} item(s) on next message) ──",
+                                        old_backend.badge(),
+                                        kind.badge(),
+                                        delta_count
+                                    ),
+                                    is_error: false,
+                                });
+                            }
                             app.toast(format!("Agent: {}", kind.label()));
                         }
                         Err(e) => app.toast(format!("Could not switch to {}: {e}", kind.label())),
@@ -668,6 +714,12 @@ async fn main() -> Result<()> {
                         }
                         ExternalTool::BatPreview(file) => {
                             if let Err(e) = external::open_bat_preview(&app.cwd, &file, &app.tools)
+                            {
+                                app.toast(format!("{e}"));
+                            }
+                        }
+                        ExternalTool::Lume(file) => {
+                            if let Err(e) = external::open_lume_viewer(&app.cwd, &file, &app.tools)
                             {
                                 app.toast(format!("{e}"));
                             }
@@ -929,6 +981,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             }
             KeyCode::Char(',') => {
                 app.open_customizations();
+                return;
+            }
+            KeyCode::Char('a') => {
+                app.jump_to_next_attention();
                 return;
             }
             _ => {}
@@ -1336,6 +1392,12 @@ fn handle_inspector_key(app: &mut App, key: KeyEvent) {
                     .push(PendingAction::RunExternal(ExternalTool::BatPreview(f)));
             }
         }
+        KeyCode::Char('l') if app.inspector_tab == InspectorTab::Files => {
+            if let Some(f) = app.workspace_files.get(app.selected_file).cloned() {
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::Lume(f)));
+            }
+        }
         KeyCode::Char('e') if app.inspector_tab == InspectorTab::Files => {
             if let Some(f) = app.workspace_files.get(app.selected_file).cloned() {
                 app.pending_actions
@@ -1345,6 +1407,7 @@ fn handle_inspector_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('n') if app.inspector_tab == InspectorTab::Diffs => {
             if !app.git.files.is_empty() {
                 app.selected_diff_file = (app.selected_diff_file + 1) % app.git.files.len();
+                app.selected_diff_hunk = 0;
                 app.inspector_scroll = 0;
             }
         }
@@ -1355,8 +1418,30 @@ fn handle_inspector_key(app: &mut App, key: KeyEvent) {
                 } else {
                     app.selected_diff_file - 1
                 };
+                app.selected_diff_hunk = 0;
                 app.inspector_scroll = 0;
             }
+        }
+        KeyCode::Char('[') if app.inspector_tab == InspectorTab::Diffs => {
+            app.selected_diff_hunk = app.selected_diff_hunk.saturating_sub(1);
+        }
+        KeyCode::Char(']') if app.inspector_tab == InspectorTab::Diffs => {
+            let max_h = app
+                .git
+                .files
+                .get(app.selected_diff_file)
+                .map(|f| f.diff_lines.iter().filter(|l| l.starts_with("@@")).count())
+                .unwrap_or(0)
+                .saturating_sub(1);
+            if app.selected_diff_hunk < max_h {
+                app.selected_diff_hunk += 1;
+            }
+        }
+        KeyCode::Char('a') if app.inspector_tab == InspectorTab::Diffs => {
+            app.stage_selected_hunk();
+        }
+        KeyCode::Char('x') if app.inspector_tab == InspectorTab::Diffs => {
+            app.discard_selected_hunk();
         }
         KeyCode::Char('d') | KeyCode::Enter if app.inspector_tab == InspectorTab::Diffs => {
             let f = app
@@ -2117,6 +2202,33 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             }
             _ => {}
         },
+        ActiveModal::Checkpoints { selected } => {
+            let len = app.checkpoints.len();
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if len > 0 {
+                        *selected = (*selected + 1) % len;
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if len > 0 {
+                        *selected = if *selected == 0 {
+                            len - 1
+                        } else {
+                            *selected - 1
+                        };
+                    }
+                }
+                KeyCode::Enter => {
+                    if len > 0 {
+                        let idx = (*selected).min(len - 1);
+                        app.pending_actions
+                            .push(PendingAction::RewindCheckpoint(idx));
+                    }
+                }
+                _ => {}
+            }
+        }
         ActiveModal::Help => {
             if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
                 app.modal = ActiveModal::None;
@@ -2189,6 +2301,17 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                             app.apply_model_choice(m);
                         }
                         app.modal = ActiveModal::None;
+                    }
+                    return;
+                }
+                if matches!(app.modal, ActiveModal::Checkpoints { .. })
+                    && contains(app.hits.modal_rect, x, y)
+                {
+                    if let Some(&(_, idx)) =
+                        app.hits.checkpoint_rows.iter().find(|(ry, _)| *ry == y)
+                    {
+                        app.pending_actions
+                            .push(PendingAction::RewindCheckpoint(idx));
                     }
                     return;
                 }
@@ -2406,6 +2529,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
             }
 
             // Top bar action buttons
+            if contains(app.hits.attention_pill, x, y) {
+                app.jump_to_next_attention();
+                return;
+            }
             if contains(app.hits.perm_badge_btn, x, y) {
                 app.cycle_permission_policy();
                 return;
@@ -2621,6 +2748,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 app.focus = FocusPane::Inspector;
                 if let Some(&(_, fidx)) = app.hits.diff_file_rows.iter().find(|(ry, _)| *ry == y) {
                     app.selected_diff_file = fidx;
+                    app.selected_diff_hunk = 0;
                     app.inspector_scroll = 0;
                 } else if let Some(&(_, fidx)) = app.hits.file_rows.iter().find(|(ry, _)| *ry == y)
                 {

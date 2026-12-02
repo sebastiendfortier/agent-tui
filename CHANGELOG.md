@@ -2,6 +2,15 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.16] - 2026-12-02
+
+### Added
+- **Cross-agent context handoff**: Switching agent backends mid-conversation preserves native per-backend session IDs, resumes prior sessions when returning to a previous backend, and automatically prepends a compact UTF-8-safe handoff briefing on the next prompt (showing a subtle divider notice in chat).
+- **Turn checkpoints & rewind (`Ctrl+K` → Rewind to Checkpoint)**: Captures isolated git tree snapshots via temporary `GIT_INDEX_FILE` before each turn (without touching `.git/index`, branches, or stashes) and restores both non-ignored working-tree files and the chat timeline.
+- **Background permission queue & jump-to-attention (`Alt+A`)**: Background tool permission requests queue safely instead of blocking, show an amber `!` indicator in the sidebar and a clickable `! N approval` / `★ N done` badge in the top bar, and open their prompt immediately on focus.
+- **Rich `@diff` / `@terminal` context mentions & hunk-level diff review**: `@diff` and `@terminal` autocomplete in the composer and expand cleanly on outbound prompts; Inspector Diffs adds `[` / `]` hunk selection, `a` to stage a single hunk, and `x` to discard a single hunk.
+- **`lume --pixel` interactive viewer & inline previews**: Press `l` in Inspector Files (or via `Ctrl+K`) to launch `lume --pixel -w` in WezTerm/Kitty/Ghostty; inline previews now pass `-p --ansi` to `lume`, extend `duckdb` support to `.json`/`.db`/`.duckdb`/`.xlsx`, and render PDF page 1 via `pdftoppm` + `chafa`.
+
 ## [0.1.15] - 2026-12-02
 
 ### Added

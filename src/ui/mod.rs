@@ -145,6 +145,15 @@ fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         " Mouse:OFF (F9) "
     };
+    let (perm_n, done_n) = app.attention_summary();
+    let attn_btn = if perm_n > 0 {
+        format!(" ! {perm_n} approval ")
+    } else if done_n > 0 {
+        format!(" ★ {done_n} done ")
+    } else {
+        String::new()
+    };
+    let show_attn = !attn_btn.is_empty();
     let show_perm = app.backend.capabilities().supports_permissions();
     let perm_btn = if show_perm {
         format!(" {} ", app.permission_policy.badge())
@@ -156,12 +165,19 @@ fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
 
     use unicode_width::UnicodeWidthStr;
     let tok_w = UnicodeWidthStr::width(tok_str.as_str());
+    let attn_w = UnicodeWidthStr::width(attn_btn.as_str());
     let perm_w = UnicodeWidthStr::width(perm_btn.as_str());
     let mouse_w = UnicodeWidthStr::width(mouse_btn);
     let cust_w = UnicodeWidthStr::width(cust_btn);
     let help_w = UnicodeWidthStr::width(help_btn);
 
-    let right_len = tok_w + if show_perm { perm_w + 1 } else { 0 } + mouse_w + cust_w + help_w + 2;
+    let right_len = tok_w
+        + if show_attn { attn_w + 1 } else { 0 }
+        + if show_perm { perm_w + 1 } else { 0 }
+        + mouse_w
+        + cust_w
+        + help_w
+        + 2;
     let left_len: usize = spans
         .iter()
         .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
@@ -169,6 +185,13 @@ fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
 
     let mut rx = area.x + (left_len + pad + tok_w) as u16;
+    if show_attn {
+        let aw = attn_w as u16;
+        app.hits.attention_pill = Rect::new(rx, area.y, aw, 1);
+        rx += aw + 1;
+    } else {
+        app.hits.attention_pill = Rect::default();
+    }
     if show_perm {
         let pw = perm_w as u16;
         app.hits.perm_badge_btn = Rect::new(rx, area.y, pw, 1);
@@ -188,6 +211,21 @@ fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     spans.push(Span::raw(" ".repeat(pad)));
     if !tok_str.is_empty() {
         spans.push(Span::styled(tok_str, Style::default().fg(Theme::muted())));
+    }
+    if show_attn {
+        let attn_col = if perm_n > 0 {
+            Theme::amber()
+        } else {
+            Theme::green()
+        };
+        spans.push(Span::styled(
+            attn_btn,
+            Style::default()
+                .fg(Theme::bg())
+                .bg(attn_col)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
     }
     if show_perm {
         let perm_col = match app.permission_policy {
@@ -531,6 +569,19 @@ mod tests {
         };
         assert!(render_to_string(&mut app, 120, 34).contains("Discard Changes?"));
 
+        app.checkpoints.push(crate::app::TurnCheckpoint {
+            id: 1,
+            item_idx: 0,
+            prompt_preview: "initial prompt".into(),
+            tree_oid: Some("abc123".into()),
+            timestamp: "12:00:00".into(),
+        });
+        app.modal = ActiveModal::Checkpoints { selected: 0 };
+        let ck_screen = render_to_string(&mut app, 120, 34);
+        assert!(ck_screen.contains("Turn Checkpoint"));
+        assert!(ck_screen.contains("initial prompt"));
+        let _ = render_to_string(&mut app, 20, 8);
+
         app.modal = ActiveModal::PermissionPrompt {
             request_id: json!(1),
             tool_name: "bash".into(),
@@ -658,6 +709,7 @@ mod tests {
             sidebar::ICON_FOLDER,
             sidebar::ICON_PROJECT_ADD,
             sidebar::ICON_ACTIVE,
+            sidebar::ICON_WAITING_PERM,
             sidebar::ICON_UNREAD,
             sidebar::ICON_IDLE,
             sidebar::ICON_ARCHIVE,
@@ -725,12 +777,17 @@ mod tests {
             worktree_path: None,
             backend: BackendKind::Pi,
             backend_session_id: None,
+            backend_sessions: std::collections::HashMap::new(),
+            last_backend_item_idx: std::collections::HashMap::new(),
+            pending_handoff: None,
+            checkpoints: Vec::new(),
             unified_id: "live-uid-2".into(),
             items: vec![ChatItem::User {
                 text: "Build sidebar UI".into(),
             }],
             is_streaming: true,
             unread_done: false,
+            waiting_permission: false,
             pi_state: PiState::default(),
             total_tokens: TokenUsage::default(),
         });

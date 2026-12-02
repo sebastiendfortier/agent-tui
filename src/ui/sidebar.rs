@@ -19,6 +19,7 @@ pub const ICON_COLLAPSED: &str = "▸";
 pub const ICON_FOLDER: &str = "◰";
 pub const ICON_PROJECT_ADD: &str = "+";
 pub const ICON_ACTIVE: &str = "●";
+pub const ICON_WAITING_PERM: &str = "!";
 pub const ICON_UNREAD: &str = "★";
 pub const ICON_IDLE: &str = "·";
 pub const ICON_ARCHIVE: &str = "⊟";
@@ -308,11 +309,17 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                 ])
             }
             SidebarRow::LiveSession { live_idx } => {
-                let (title, is_active, is_busy, unread_done) = {
+                let (title, is_active, is_busy, unread_done, waiting_perm) = {
                     let ls = &app.live_sessions[*live_idx];
                     let is_active = ls.key == app.active_session_key;
                     let is_busy = ls.is_streaming || (is_active && app.is_streaming);
-                    (ls.title.clone(), is_active, is_busy, ls.unread_done)
+                    (
+                        ls.title.clone(),
+                        is_active,
+                        is_busy,
+                        ls.unread_done,
+                        ls.waiting_permission,
+                    )
                 };
                 let target = ConversationTarget::Live {
                     live_idx: *live_idx,
@@ -326,6 +333,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                     is_active,
                     is_busy,
                     unread_done,
+                    waiting_perm,
                     is_selected,
                     is_hovered,
                     target,
@@ -357,6 +365,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                     &title,
                     is_active,
                     is_busy,
+                    false,
                     false,
                     is_selected,
                     is_hovered,
@@ -397,11 +406,14 @@ fn render_conversation_row(
     is_active: bool,
     is_busy: bool,
     unread_done: bool,
+    waiting_perm: bool,
     is_selected: bool,
     is_hovered: bool,
     target: ConversationTarget,
 ) -> Line<'static> {
-    let (status_icon, status_color) = if is_busy {
+    let (status_icon, status_color) = if waiting_perm {
+        (ICON_WAITING_PERM, Theme::amber())
+    } else if is_busy {
         (spinner_char(app.tick), Theme::amber())
     } else if unread_done {
         (ICON_UNREAD, Theme::green())

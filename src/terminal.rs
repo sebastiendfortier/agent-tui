@@ -132,6 +132,20 @@ impl EmbeddedTerminal {
         }
     }
 
+    /// Extract the last `max_lines` non-trailing-blank lines of the terminal screen as plain text.
+    pub fn screen_text_tail(&self, max_lines: usize) -> String {
+        let Ok(p) = self.parser.lock() else {
+            return String::new();
+        };
+        let contents = p.screen().contents();
+        let mut lines: Vec<&str> = contents.lines().map(str::trim_end).collect();
+        while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        let start = lines.len().saturating_sub(max_lines.max(1));
+        lines[start..].join("\n")
+    }
+
     pub fn send_key(&mut self, key: KeyEvent) {
         let app_cursor = self
             .parser

@@ -509,6 +509,42 @@ pub fn open_bat_preview(cwd: &Path, file: &str, tools: &AvailableTools) -> Resul
     Ok(())
 }
 
+/// Detect whether the enclosing terminal supports Kitty Graphics pixel rendering (WezTerm, Kitty, Ghostty).
+pub fn supports_pixel_graphics() -> bool {
+    if std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+    {
+        return true;
+    }
+    std::env::var("TERM_PROGRAM")
+        .map(|v| {
+            let l = v.to_ascii_lowercase();
+            l.contains("wezterm") || l.contains("kitty") || l.contains("ghostty")
+        })
+        .unwrap_or(false)
+}
+
+/// Open a Markdown file interactively in `lume` (`--pixel -w` in WezTerm/Kitty/Ghostty, else `-w`).
+pub fn open_lume_viewer(cwd: &Path, file: &str, tools: &AvailableTools) -> Result<()> {
+    if !tools.lume {
+        anyhow::bail!("`lume` not found on PATH");
+    }
+    let mut cmd = Command::new("lume");
+    if supports_pixel_graphics() {
+        cmd.arg("--pixel");
+    }
+    let _ = cmd
+        .arg("-w")
+        .arg(file)
+        .current_dir(cwd)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

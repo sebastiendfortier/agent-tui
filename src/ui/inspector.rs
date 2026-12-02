@@ -65,8 +65,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let hint = match app.inspector_tab {
-        InspectorTab::Diffs => " s/S stage · c comment · C commit · r discard · d delta · e edit ",
-        InspectorTab::Files => " ↵ @mention · b bat · e edit · [yazi] · drag ─ ",
+        InspectorTab::Diffs => {
+            " s/S stage · a/x hunk +/- · [/] hunk · c comment · C commit · r discard · d delta "
+        }
+        InspectorTab::Files => " ↵ @mention · l lume · b bat · e edit · [yazi] · drag ─ ",
         InspectorTab::Tools => " j/k select · scroll output · drag ─ to resize ",
         InspectorTab::Terminal => " Interactive login bash · Esc to leave focus · Ctrl+Q quit ",
     };
@@ -271,32 +273,61 @@ fn render_diffs(frame: &mut Frame, app: &mut App, area: Rect) {
         if app.inspector_scroll > max_scroll {
             app.inspector_scroll = max_scroll;
         }
-        let diff_lines: Vec<Line<'static>> = file
+        let total_hunks = file
             .diff_lines
             .iter()
-            .skip(app.inspector_scroll)
-            .take(view_h)
-            .map(|dl| {
+            .filter(|l| l.starts_with("@@"))
+            .count();
+        let active_hunk = if total_hunks > 0 {
+            app.selected_diff_hunk.min(total_hunks - 1)
+        } else {
+            0
+        };
+        let mut cur_hunk: isize = -1;
+        let mut rendered: Vec<Line<'static>> = Vec::with_capacity(file.diff_lines.len());
+        for dl in &file.diff_lines {
+            if dl.starts_with("@@") {
+                cur_hunk += 1;
+                let is_sel = cur_hunk as usize == active_hunk;
+                let label = if total_hunks > 0 && is_sel {
+                    format!("{dl} [hunk {}/{total_hunks}]", active_hunk + 1)
+                } else {
+                    dl.clone()
+                };
+                let text = truncate_chars(&label, diff_w);
+                let style = if is_sel {
+                    Style::default()
+                        .fg(Theme::accent_cyan())
+                        .bg(Theme::selection_bg())
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Theme::accent_cyan())
+                };
+                rendered.push(Line::from(Span::styled(text, style)));
+            } else {
                 let text = truncate_chars(dl, diff_w);
-                if dl.starts_with("@@") {
-                    Line::from(Span::styled(
-                        text,
-                        Style::default().fg(Theme::accent_cyan()),
-                    ))
-                } else if dl.starts_with('+') && !dl.starts_with("+++") {
-                    Line::from(Span::styled(
+                if dl.starts_with('+') && !dl.starts_with("+++") {
+                    rendered.push(Line::from(Span::styled(
                         text,
                         Style::default().fg(Theme::green()).bg(Theme::diff_add_bg()),
-                    ))
+                    )));
                 } else if dl.starts_with('-') && !dl.starts_with("---") {
-                    Line::from(Span::styled(
+                    rendered.push(Line::from(Span::styled(
                         text,
                         Style::default().fg(Theme::red()).bg(Theme::diff_del_bg()),
-                    ))
+                    )));
                 } else {
-                    Line::from(Span::styled(text, Style::default().fg(Theme::muted())))
+                    rendered.push(Line::from(Span::styled(
+                        text,
+                        Style::default().fg(Theme::muted()),
+                    )));
                 }
-            })
+            }
+        }
+        let diff_lines: Vec<Line<'static>> = rendered
+            .into_iter()
+            .skip(app.inspector_scroll)
+            .take(view_h)
             .collect();
         frame.render_widget(Paragraph::new(diff_lines), split[2]);
     }

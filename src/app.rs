@@ -17,7 +17,7 @@ use chrono::Utc;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -361,6 +361,9 @@ pub enum ActiveModal {
         target: ConversationTarget,
         input: String,
     },
+    Checkpoints {
+        selected: usize,
+    },
     Help,
 }
 
@@ -403,6 +406,32 @@ pub enum ChatItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct HandoffContext {
+    pub from_backend: BackendKind,
+    pub from_item_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnCheckpoint {
+    pub id: usize,
+    pub item_idx: usize,
+    pub prompt_preview: String,
+    pub tree_oid: Option<String>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedPermission {
+    pub session_key: String,
+    pub session_title: String,
+    pub backend: BackendKind,
+    pub request_id: Value,
+    pub tool_name: String,
+    pub detail: String,
+    pub allow_option_id: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct LiveSession {
     pub key: String,
     pub title: String,
@@ -413,10 +442,15 @@ pub struct LiveSession {
     pub worktree_path: Option<PathBuf>,
     pub backend: BackendKind,
     pub backend_session_id: Option<String>,
+    pub backend_sessions: HashMap<BackendKind, String>,
+    pub last_backend_item_idx: HashMap<BackendKind, usize>,
+    pub pending_handoff: Option<HandoffContext>,
+    pub checkpoints: Vec<TurnCheckpoint>,
     pub unified_id: String,
     pub items: Vec<ChatItem>,
     pub is_streaming: bool,
     pub unread_done: bool,
+    pub waiting_permission: bool,
     pub pi_state: PiState,
     pub total_tokens: TokenUsage,
 }
@@ -498,6 +532,7 @@ pub struct HitRegions {
     pub yazi_btn: Rect,
     pub mouse_toggle_btn: Rect,
     pub perm_badge_btn: Rect,
+    pub attention_pill: Rect,
     pub customize_btn: Rect,
     pub help_btn: Rect,
     pub diff_file_rows: Vec<(u16, usize)>,
@@ -519,6 +554,7 @@ pub struct HitRegions {
     pub folder_browser_hidden_btn: Rect,
     pub folder_browser_select_btn: Rect,
     pub folder_browser_cancel_btn: Rect,
+    pub checkpoint_rows: Vec<(u16, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -528,6 +564,7 @@ pub enum ExternalTool {
     DeltaDiff(Option<String>),
     Editor(String),
     BatPreview(String),
+    Lume(String),
     BrowseFolderFzf(PathBuf),
     BrowseFolderYazi(PathBuf),
 }
@@ -579,6 +616,7 @@ pub enum PendingAction {
         request_id: Value,
         option_id: Option<String>,
     },
+    RewindCheckpoint(usize),
     Notify(String),
 }
 
@@ -611,6 +649,11 @@ pub struct App {
     pub active_session_key: String,
     pub active_unified_id: String,
     pub active_backend_session_id: Option<String>,
+    pub backend_sessions: HashMap<BackendKind, String>,
+    pub last_backend_item_idx: HashMap<BackendKind, usize>,
+    pub pending_handoff: Option<HandoffContext>,
+    pub checkpoints: Vec<TurnCheckpoint>,
+    pub pending_permissions: Vec<QueuedPermission>,
     /// Original repo root if the active session is running inside an isolated git worktree.
     pub active_worktree_repo: Option<PathBuf>,
     pub live_sessions: Vec<LiveSession>,
@@ -661,6 +704,7 @@ pub struct App {
     pub git: GitSnapshot,
     pub workspace_files: Vec<String>,
     pub selected_diff_file: usize,
+    pub selected_diff_hunk: usize,
     pub selected_file: usize,
     pub file_preview_path: String,
     pub file_preview_engine: String,
@@ -733,6 +777,11 @@ impl App {
             active_session_key: "s1".to_string(),
             active_unified_id: format!("ut-{}-{}-s1", Utc::now().timestamp(), std::process::id()),
             active_backend_session_id: None,
+            backend_sessions: HashMap::new(),
+            last_backend_item_idx: HashMap::new(),
+            pending_handoff: None,
+            checkpoints: Vec::new(),
+            pending_permissions: Vec::new(),
             active_worktree_repo: None,
             live_sessions: Vec::new(),
             next_session_seq: 2,
@@ -772,6 +821,7 @@ impl App {
             git,
             workspace_files,
             selected_diff_file: 0,
+            selected_diff_hunk: 0,
             selected_file: 0,
             file_preview_path: String::new(),
             file_preview_engine: String::new(),
@@ -1410,6 +1460,10 @@ impl App {
             existing.worktree_path = worktree_path;
             existing.backend = self.backend;
             existing.backend_session_id = session_link.clone();
+            existing.backend_sessions = self.backend_sessions.clone();
+            existing.last_backend_item_idx = self.last_backend_item_idx.clone();
+            existing.pending_handoff = self.pending_handoff.clone();
+            existing.checkpoints = self.checkpoints.clone();
             existing.unified_id = self.active_unified_id.clone();
             existing.items = self.items.clone();
             existing.is_streaming = self.is_streaming;
@@ -1432,10 +1486,15 @@ impl App {
                     worktree_path,
                     backend: self.backend,
                     backend_session_id: session_link,
+                    backend_sessions: self.backend_sessions.clone(),
+                    last_backend_item_idx: self.last_backend_item_idx.clone(),
+                    pending_handoff: self.pending_handoff.clone(),
+                    checkpoints: self.checkpoints.clone(),
                     unified_id: self.active_unified_id.clone(),
                     items: self.items.clone(),
                     is_streaming: self.is_streaming,
                     unread_done: false,
+                    waiting_permission: false,
                     pi_state: self.pi_state.clone(),
                     total_tokens: self.total_tokens.clone(),
                 },
@@ -1671,10 +1730,15 @@ impl App {
             return;
         };
         target.unread_done = false;
+        target.waiting_permission = false;
         let cloned = target.clone();
         self.active_session_key = cloned.key;
         self.active_unified_id = cloned.unified_id;
         self.active_backend_session_id = cloned.backend_session_id;
+        self.backend_sessions = cloned.backend_sessions;
+        self.last_backend_item_idx = cloned.last_backend_item_idx;
+        self.pending_handoff = cloned.pending_handoff;
+        self.checkpoints = cloned.checkpoints;
         self.active_session_path = cloned.pi_state.session_file.as_ref().map(PathBuf::from);
         if let Some(wt) = cloned.worktree_path {
             self.active_worktree_repo = Some(cloned.cwd);
@@ -1697,11 +1761,63 @@ impl App {
         self.sync_active_backend_capabilities();
         self.refresh_git_and_files();
         self.focus = FocusPane::Composer;
-        self.toast(format!(
-            "Switched to {} [{}]",
-            cloned.title,
-            cloned.backend.badge()
-        ));
+        if let Some(pos) = self
+            .pending_permissions
+            .iter()
+            .position(|p| p.session_key == self.active_session_key)
+        {
+            let perm = self.pending_permissions.remove(pos);
+            let banner = format!(
+                "Approval needed in {} [{}]",
+                perm.session_title,
+                perm.backend.badge()
+            );
+            self.modal = ActiveModal::PermissionPrompt {
+                request_id: perm.request_id,
+                tool_name: perm.tool_name,
+                detail: perm.detail,
+                allow_option_id: perm.allow_option_id,
+            };
+            self.toast(banner);
+        } else {
+            self.toast(format!(
+                "Switched to {} [{}]",
+                cloned.title,
+                cloned.backend.badge()
+            ));
+        }
+    }
+
+    /// Count background sessions waiting on tool permission or having unread completed output.
+    pub fn attention_summary(&self) -> (usize, usize) {
+        let perms = self.pending_permissions.len();
+        let done = self
+            .live_sessions
+            .iter()
+            .filter(|s| s.key != self.active_session_key && s.unread_done)
+            .count();
+        (perms, done)
+    }
+
+    /// Switch directly to the next background session needing approval or finished running.
+    pub fn jump_to_next_attention(&mut self) {
+        if let Some(perm) = self.pending_permissions.first() {
+            let sk = perm.session_key.clone();
+            if let Some(live_idx) = self.live_sessions.iter().position(|s| s.key == sk) {
+                self.switch_to_live_session(live_idx);
+                return;
+            }
+            self.pending_permissions.remove(0);
+        }
+        if let Some(live_idx) = self
+            .live_sessions
+            .iter()
+            .position(|s| s.key != self.active_session_key && s.unread_done)
+        {
+            self.switch_to_live_session(live_idx);
+            return;
+        }
+        self.toast("No background sessions need attention");
     }
 
     fn finalize_streaming_items(items: &mut [ChatItem]) {
@@ -1721,6 +1837,9 @@ impl App {
             return;
         }
         // Background parallel session update!
+        let mut notify_msg: Option<String> = None;
+        let mut queued_perm: Option<QueuedPermission> = None;
+        let mut prune_perms = false;
         if let Some(bg) = self.live_sessions.iter_mut().find(|s| s.key == session_key) {
             match ev {
                 RpcEvent::State(st) => bg.pi_state = st,
@@ -1738,16 +1857,38 @@ impl App {
                 RpcEvent::AgentEnd => {
                     bg.is_streaming = false;
                     bg.unread_done = true;
+                    bg.waiting_permission = false;
+                    prune_perms = true;
                     Self::finalize_streaming_items(&mut bg.items);
                     Self::persist_live_session(bg);
                     let title = bg.title.clone();
                     if self.config.notify_on_complete {
-                        self.pending_actions.push(PendingAction::Notify(format!(
-                            "agent-tui: Finished {title}"
-                        )));
+                        notify_msg = Some(format!("agent-tui: Finished {title}"));
                     }
                 }
+                RpcEvent::PermissionRequest {
+                    request_id,
+                    tool_name,
+                    detail,
+                    allow_option_id,
+                } => {
+                    bg.waiting_permission = true;
+                    notify_msg = Some(format!(
+                        "agent-tui: Approval needed in {} ({tool_name})",
+                        bg.title
+                    ));
+                    queued_perm = Some(QueuedPermission {
+                        session_key: bg.key.clone(),
+                        session_title: bg.title.clone(),
+                        backend: bg.backend,
+                        request_id,
+                        tool_name,
+                        detail,
+                        allow_option_id,
+                    });
+                }
                 RpcEvent::BackendSessionId(sid) => {
+                    bg.backend_sessions.insert(bg.backend, sid.clone());
                     bg.backend_session_id = Some(sid);
                     Self::persist_live_session(bg);
                 }
@@ -1880,6 +2021,8 @@ impl App {
                 }
                 RpcEvent::ProcessExited(code) => {
                     bg.is_streaming = false;
+                    bg.waiting_permission = false;
+                    prune_perms = true;
                     Self::finalize_streaming_items(&mut bg.items);
                     bg.items.push(ChatItem::System {
                         text: format!("{} exited ({code:?})", bg.backend.label()),
@@ -1889,6 +2032,22 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if prune_perms {
+            self.pending_permissions
+                .retain(|p| p.session_key != session_key);
+        }
+        if let Some(perm) = queued_perm {
+            let dup = self
+                .pending_permissions
+                .iter()
+                .any(|p| p.session_key == perm.session_key && p.request_id == perm.request_id);
+            if !dup {
+                self.pending_permissions.push(perm);
+            }
+        }
+        if let Some(msg) = notify_msg {
+            self.pending_actions.push(PendingAction::Notify(msg));
         }
     }
 
@@ -2122,6 +2281,12 @@ impl App {
         self.git = collect_git_snapshot(&self.cwd);
         if self.selected_diff_file >= self.git.files.len() {
             self.selected_diff_file = 0;
+            self.selected_diff_hunk = 0;
+        } else if let Some(f) = self.git.files.get(self.selected_diff_file) {
+            let hunk_cnt = f.diff_lines.iter().filter(|l| l.starts_with("@@")).count();
+            if self.selected_diff_hunk >= hunk_cnt {
+                self.selected_diff_hunk = hunk_cnt.saturating_sub(1);
+            }
         }
         self.workspace_files = scan_workspace_files(&self.cwd, 500);
         if self.selected_file >= self.workspace_files.len() {
@@ -2320,6 +2485,7 @@ impl App {
                 self.pending_actions.push(PendingAction::RefreshState);
             }
             RpcEvent::BackendSessionId(sid) => {
+                self.backend_sessions.insert(self.backend, sid.clone());
                 if self.active_backend_session_id.as_deref() != Some(sid.as_str()) {
                     self.active_backend_session_id = Some(sid);
                     self.persist_active_session();
@@ -2553,6 +2719,166 @@ impl App {
         self.send_prompt_text(raw, true);
     }
 
+    /// Build a compact UTF-8-safe conversation handoff briefing when switching agent backends.
+    pub fn build_handoff_prefix(&self, handoff: &HandoffContext) -> Option<String> {
+        let start = handoff.from_item_idx.min(self.items.len());
+        let slice = &self.items[start..];
+        let mut entries: Vec<String> = Vec::new();
+        for item in slice {
+            match item {
+                ChatItem::User { text } => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        entries.push(format!(
+                            "User: {}",
+                            crate::pi::sessions::truncate_chars(trimmed, 800)
+                        ));
+                    }
+                }
+                ChatItem::Assistant { text, .. } => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        entries.push(format!(
+                            "Assistant: {}",
+                            crate::pi::sessions::truncate_chars(trimmed, 1200)
+                        ));
+                    }
+                }
+                ChatItem::ToolCall { name, is_error, .. } => {
+                    let status = if *is_error { "error" } else { "ok" };
+                    entries.push(format!("Tool: {name} ({status})"));
+                }
+                ChatItem::System { .. } => {}
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+
+        const MAX_HANDOFF_BYTES: usize = 7800;
+        let header = format!(
+            "[CONVERSATION HANDOFF from {} — continue seamlessly without asking the user to repeat prior context]",
+            handoff.from_backend.label()
+        );
+        let footer = "[END HANDOFF — User's new message follows]";
+
+        let mut git_note = String::new();
+        if !self.git.files.is_empty() {
+            let paths: Vec<&str> = self
+                .git
+                .files
+                .iter()
+                .take(15)
+                .map(|f| f.path.as_str())
+                .collect();
+            git_note = format!("Modified files: {}", paths.join(", "));
+            if self.git.files.len() > 15 {
+                git_note.push_str(&format!(" (+{} more)", self.git.files.len() - 15));
+            }
+        }
+
+        let mut reserved = header.len() + footer.len() + 4;
+        if !git_note.is_empty() {
+            reserved += git_note.len() + 1;
+        }
+        let budget = MAX_HANDOFF_BYTES.saturating_sub(reserved);
+
+        // Prefer the most recent turns if the conversation exceeds the handoff budget.
+        let mut selected_rev = Vec::new();
+        let mut used = 0usize;
+        for line in entries.iter().rev() {
+            let needed = line.len() + 1;
+            if used + needed > budget && !selected_rev.is_empty() {
+                break;
+            }
+            if needed <= budget {
+                used += needed;
+                selected_rev.push(line.as_str());
+            } else {
+                // Single oversized turn: keep trailing or leading slice cleanly on char boundary.
+                let mut end = budget;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 0 {
+                    selected_rev.push(&line[..end]);
+                }
+                break;
+            }
+        }
+        selected_rev.reverse();
+
+        let mut out = String::new();
+        out.push_str(&header);
+        out.push('\n');
+        for line in selected_rev {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if !git_note.is_empty() {
+            out.push_str(&git_note);
+            out.push('\n');
+        }
+        out.push_str(footer);
+        Some(out)
+    }
+
+    fn has_standalone_token(text: &str, token: &str) -> bool {
+        let mut start = 0;
+        while let Some(rel) = text[start..].find(token) {
+            let idx = start + rel;
+            let before_ok = idx == 0
+                || text[..idx]
+                    .chars()
+                    .next_back()
+                    .map(char::is_whitespace)
+                    .unwrap_or(true);
+            let after_idx = idx + token.len();
+            let after_ok = after_idx >= text.len()
+                || text[after_idx..]
+                    .chars()
+                    .next()
+                    .map(|c| c.is_whitespace() || matches!(c, ',' | '.' | ':' | ')' | ']'))
+                    .unwrap_or(true);
+            if before_ok && after_ok {
+                return true;
+            }
+            start = after_idx;
+        }
+        false
+    }
+
+    /// Expand virtual context mentions (`@diff`, `@terminal`) into structured context blocks
+    /// on outbound prompts while leaving the UI chat bubble concise.
+    pub fn expand_context_mentions(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        if Self::has_standalone_token(text, "@diff") {
+            let diff = crate::git::working_tree_diff(&self.cwd, 6000);
+            if diff.is_empty() {
+                out.push_str("\n\n<git_diff>\n(working tree clean)\n</git_diff>");
+            } else {
+                out.push_str(&format!("\n\n<git_diff>\n{diff}\n</git_diff>"));
+            }
+        }
+        if Self::has_standalone_token(text, "@terminal") {
+            let term_out = self
+                .terminal
+                .as_ref()
+                .map(|t| t.screen_text_tail(60))
+                .unwrap_or_default();
+            if term_out.is_empty() {
+                out.push_str(
+                    "\n\n<terminal_output>\n(terminal empty or not opened)\n</terminal_output>",
+                );
+            } else {
+                out.push_str(&format!(
+                    "\n\n<terminal_output>\n{term_out}\n</terminal_output>"
+                ));
+            }
+        }
+        out
+    }
+
     pub fn send_prompt_text(&mut self, raw: String, record_history: bool) {
         if raw.trim().is_empty() {
             return;
@@ -2572,24 +2898,47 @@ impl App {
             return;
         }
 
+        // Carry over cross-agent context on the first non-slash message after switching backends.
+        let handoff_prefix = if !raw.starts_with('/') {
+            self.pending_handoff
+                .take()
+                .and_then(|h| self.build_handoff_prefix(&h))
+        } else {
+            None
+        };
+
+        let expanded = self.expand_context_mentions(&raw);
         // Pi has no session mode, so Plan/Ask is an instruction on that prompt only.
         // Never prepend the banner before a native `/command` so Pi executes the command.
-        let outbound = if self.backend == BackendKind::Pi && !raw.starts_with('/') {
+        let mut outbound = if self.backend == BackendKind::Pi && !raw.starts_with('/') {
             match self.agent_mode {
-                AgentMode::Agent => raw.clone(),
+                AgentMode::Agent => expanded.clone(),
                 AgentMode::Plan => format!(
-                    "[PLAN MODE — Do NOT modify files or run mutating commands. Inspect code and produce a clear step-by-step plan.]\n\n{raw}"
+                    "[PLAN MODE — Do NOT modify files or run mutating commands. Inspect code and produce a clear step-by-step plan.]\n\n{expanded}"
                 ),
                 AgentMode::Ask => format!(
-                    "[ASK MODE — Answer concisely without modifying files.]\n\n{raw}"
+                    "[ASK MODE — Answer concisely without modifying files.]\n\n{expanded}"
                 ),
             }
         } else {
-            raw.clone()
+            expanded
         };
+        if let Some(prefix) = handoff_prefix {
+            outbound = format!("{prefix}\n\n{outbound}");
+        }
 
         if record_history {
             self.prompt_history.push(raw.clone());
+        }
+        if !self.is_streaming {
+            let tree_oid = crate::git::create_checkpoint(&self.cwd).ok();
+            self.checkpoints.push(TurnCheckpoint {
+                id: self.checkpoints.len() + 1,
+                item_idx: self.items.len(),
+                prompt_preview: crate::pi::sessions::truncate_chars(&raw, 60),
+                tree_oid,
+                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            });
         }
         let pin_dir = self
             .active_worktree_repo
@@ -2782,6 +3131,43 @@ impl App {
         }
     }
 
+    pub fn open_checkpoints_modal(&mut self) {
+        if self.checkpoints.is_empty() {
+            self.toast("No turn checkpoints recorded yet in this conversation");
+            return;
+        }
+        let selected = self.checkpoints.len().saturating_sub(1);
+        self.modal = ActiveModal::Checkpoints { selected };
+    }
+
+    pub fn rewind_to_checkpoint(&mut self, idx: usize) {
+        let Some(cp) = self.checkpoints.get(idx).cloned() else {
+            return;
+        };
+        let mut files_note = "chat only";
+        if let Some(ref oid) = cp.tree_oid {
+            match crate::git::restore_checkpoint(&self.cwd, oid) {
+                Ok(()) => files_note = "files + chat",
+                Err(e) => {
+                    self.toast(format!("Checkpoint file restore failed: {e}"));
+                    return;
+                }
+            }
+        }
+        self.items.truncate(cp.item_idx.min(self.items.len()));
+        self.checkpoints.truncate(idx);
+        self.is_streaming = false;
+        self.turn_may_edit = false;
+        self.chat_select = None;
+        self.chat_auto_scroll = true;
+        self.pending_handoff = None;
+        self.modal = ActiveModal::None;
+        self.refresh_git_and_files();
+        self.save_active_session();
+        self.persist_active_session();
+        self.toast(format!("Rewound to checkpoint #{} ({files_note})", cp.id));
+    }
+
     pub fn open_model_picker(&mut self) {
         if let Some(list) = self.models_by_backend.get(&self.backend) {
             if !list.is_empty() && self.models.is_empty() {
@@ -2827,6 +3213,56 @@ impl App {
             Ok(()) => {
                 self.refresh_git_and_files();
                 self.toast("Staged all changes");
+            }
+            Err(e) => self.toast(format!("{e}")),
+        }
+    }
+
+    pub fn stage_selected_hunk(&mut self) {
+        let Some(f) = self.git.files.get(self.selected_diff_file).cloned() else {
+            self.toast("No diff file selected");
+            return;
+        };
+        let hunks = crate::git::file_unstaged_hunks(&self.cwd, &f.path);
+        if hunks.is_empty() {
+            self.toast(format!("No unstaged hunks in {}", f.path));
+            return;
+        }
+        let idx = self.selected_diff_hunk.min(hunks.len() - 1);
+        match crate::git::apply_hunk_patch(&self.cwd, &hunks[idx].patch, true, false) {
+            Ok(()) => {
+                self.refresh_git_and_files();
+                self.toast(format!(
+                    "Staged hunk {}/{} of {}",
+                    idx + 1,
+                    hunks.len(),
+                    f.path
+                ));
+            }
+            Err(e) => self.toast(format!("{e}")),
+        }
+    }
+
+    pub fn discard_selected_hunk(&mut self) {
+        let Some(f) = self.git.files.get(self.selected_diff_file).cloned() else {
+            self.toast("No diff file selected");
+            return;
+        };
+        let hunks = crate::git::file_unstaged_hunks(&self.cwd, &f.path);
+        if hunks.is_empty() {
+            self.toast(format!("No unstaged hunks in {}", f.path));
+            return;
+        }
+        let idx = self.selected_diff_hunk.min(hunks.len() - 1);
+        match crate::git::apply_hunk_patch(&self.cwd, &hunks[idx].patch, false, true) {
+            Ok(()) => {
+                self.refresh_git_and_files();
+                self.toast(format!(
+                    "Discarded hunk {}/{} of {}",
+                    idx + 1,
+                    hunks.len(),
+                    f.path
+                ));
             }
             Err(e) => self.toast(format!("{e}")),
         }
@@ -3480,7 +3916,7 @@ impl App {
             }
         }
 
-        // @file mention anywhere after whitespace or start
+        // @file & virtual context mentions (@diff, @terminal) after whitespace or start
         if let Some(at_pos) = before.rfind('@') {
             let valid_boundary = at_pos == 0
                 || before[..at_pos]
@@ -3491,13 +3927,25 @@ impl App {
             let query = &before[at_pos + 1..];
             if valid_boundary && !query.contains(char::is_whitespace) {
                 let q = query.to_lowercase();
-                self.completion_items = self
-                    .workspace_files
-                    .iter()
-                    .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
-                    .take(8)
-                    .map(|f| (format!("@{f}"), "file".to_string()))
-                    .collect();
+                let mut items: Vec<(String, String)> = Vec::new();
+                for (tok, desc) in [
+                    ("@diff", "current git diff"),
+                    ("@terminal", "recent terminal output"),
+                ] {
+                    let bare = &tok[1..];
+                    if q.is_empty() || bare.contains(&q) {
+                        items.push((tok.to_string(), desc.to_string()));
+                    }
+                }
+                for f in &self.workspace_files {
+                    if items.len() >= 10 {
+                        break;
+                    }
+                    if q.is_empty() || f.to_lowercase().contains(&q) {
+                        items.push((format!("@{f}"), "file".to_string()));
+                    }
+                }
+                self.completion_items = items;
                 if !self.completion_items.is_empty() {
                     self.completion_trigger = Some((at_pos, '@'));
                 }
@@ -3577,6 +4025,12 @@ impl App {
         }
         entries.extend([
             ("abort", "Stop / Abort Running Agent", "Esc"),
+            (
+                "jump_attention",
+                "Jump to Waiting / Finished Agent",
+                "Alt+A",
+            ),
+            ("checkpoints", "Rewind to Checkpoint", ""),
             ("rename", "Rename Active Conversation", ""),
             ("archive", "Archive Active Conversation", ""),
             ("automations", "Automations & Scheduled Prompts…", ""),
@@ -3587,6 +4041,11 @@ impl App {
             ("terminal", "Open Inspector: Terminal", "Alt+3"),
             ("fzf", "Fuzzy Find @file (fzf + bat)", "Ctrl+F"),
             ("yazi", "Open File Manager (yazi)", "Ctrl+E"),
+            (
+                "lume_preview",
+                "Open Selected File in lume (--pixel)",
+                "l (Files)",
+            ),
             (
                 "edit_file",
                 "Edit Selected File in $EDITOR",
@@ -3633,6 +4092,8 @@ impl App {
                 self.pending_actions.push(PendingAction::Abort);
                 self.toast("Stopping agent…");
             }
+            "jump_attention" => self.jump_to_next_attention(),
+            "checkpoints" => self.open_checkpoints_modal(),
             "rename" => {
                 self.save_active_session();
                 if let Some(live_idx) = self
@@ -3683,6 +4144,14 @@ impl App {
             "yazi" => self
                 .pending_actions
                 .push(PendingAction::RunExternal(ExternalTool::Yazi)),
+            "lume_preview" => {
+                if let Some(f) = self.workspace_files.get(self.selected_file).cloned() {
+                    self.pending_actions
+                        .push(PendingAction::RunExternal(ExternalTool::Lume(f)));
+                } else {
+                    self.toast("No file selected in Inspector Files");
+                }
+            }
             "edit_file" => {
                 let target = match self.inspector_tab {
                     InspectorTab::Diffs => self
@@ -4636,12 +5105,17 @@ mod tests {
             worktree_path: None,
             backend: BackendKind::Pi,
             backend_session_id: None,
+            backend_sessions: HashMap::new(),
+            last_backend_item_idx: HashMap::new(),
+            pending_handoff: None,
+            checkpoints: Vec::new(),
             unified_id: saved.id.clone(),
             items: vec![ChatItem::User {
                 text: "Initial prompt title".into(),
             }],
             is_streaming: false,
             unread_done: false,
+            waiting_permission: false,
             pi_state: PiState::default(),
             total_tokens: TokenUsage::default(),
         });
@@ -4918,10 +5392,15 @@ mod tests {
             worktree_path: None,
             backend: BackendKind::Agy,
             backend_session_id: None,
+            backend_sessions: HashMap::new(),
+            last_backend_item_idx: HashMap::new(),
+            pending_handoff: None,
+            checkpoints: Vec::new(),
             unified_id: "uid-bg".into(),
             items: vec![ChatItem::User { text: "hi".into() }],
             is_streaming: true,
             unread_done: false,
+            waiting_permission: false,
             pi_state: PiState::default(),
             total_tokens: TokenUsage::default(),
         });
@@ -4990,5 +5469,145 @@ mod tests {
         assert_eq!(App::chat_selection_text(&lines, (4, 5), (8, 5)), "Hello");
         // Drag ending left of line_x=2 selects nothing
         assert_eq!(App::chat_selection_text(&lines, (0, 5), (1, 5)), "");
+    }
+
+    #[test]
+    fn backend_switch_builds_handoff_context_and_expands_at_diff_and_terminal() {
+        let mut app = test_app();
+        app.backend = BackendKind::Agy;
+        app.items.push(ChatItem::User {
+            text: "Inspect parser bug".into(),
+        });
+        app.items.push(ChatItem::Assistant {
+            thinking: String::new(),
+            thinking_expanded: false,
+            text: "Found root cause in src/backend.rs".into(),
+            streaming: false,
+        });
+        app.items.push(ChatItem::ToolCall {
+            id: "tc1".into(),
+            name: "read".into(),
+            args: json!({"path": "src/backend.rs"}),
+            output: "ok".into(),
+            is_error: false,
+            running: false,
+            duration_ms: Some(4),
+            expanded: false,
+        });
+
+        let handoff = HandoffContext {
+            from_backend: BackendKind::Agy,
+            from_item_idx: 0,
+        };
+        let briefing = app
+            .build_handoff_prefix(&handoff)
+            .expect("non-empty handoff");
+        assert!(briefing.contains("CONVERSATION HANDOFF from agy-cli (Antigravity ACP)"));
+        assert!(briefing.contains("Inspect parser bug"));
+        assert!(briefing.contains("Found root cause in src/backend.rs"));
+        assert!(briefing.contains("Tool: read (ok)"));
+        assert!(briefing.len() <= 8000);
+
+        app.backend = BackendKind::OpenCode;
+        app.pending_handoff = Some(handoff);
+        app.pending_actions.clear();
+        app.input = "Finish the fix using @diff and @terminal".into();
+        app.cursor = app.input.len();
+        app.submit_composer();
+
+        assert!(
+            app.pending_handoff.is_none(),
+            "handoff consumed on first turn"
+        );
+        // User bubble stays concise
+        assert!(matches!(
+            app.items.last(),
+            Some(ChatItem::User { text }) if text == "Finish the fix using @diff and @terminal"
+        ));
+        // Outbound prompt contains handoff + @diff + @terminal expansions
+        let outbound = app
+            .pending_actions
+            .iter()
+            .find_map(|a| match a {
+                PendingAction::SendPrompt(p) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("SendPrompt queued");
+        assert!(outbound.contains("CONVERSATION HANDOFF from agy-cli (Antigravity ACP)"));
+        assert!(outbound.contains("<git_diff>"));
+        assert!(outbound.contains("<terminal_output>"));
+
+        // `@diff` completion offers @diff & @terminal ahead of files
+        app.input = "check @d".into();
+        app.cursor = app.input.len();
+        app.update_completions();
+        assert_eq!(
+            app.completion_items.first().map(|(c, _)| c.as_str()),
+            Some("@diff")
+        );
+    }
+
+    #[test]
+    fn background_permission_queues_and_jump_to_attention_opens_prompt() {
+        let mut app = test_app();
+        app.active_session_key = "s1".into();
+        app.live_sessions.push(LiveSession {
+            key: "s2".into(),
+            title: "Worker Task".into(),
+            custom_title: false,
+            cwd: app.cwd.clone(),
+            worktree_path: None,
+            backend: BackendKind::Agy,
+            backend_session_id: Some("agy-s2".into()),
+            backend_sessions: HashMap::new(),
+            last_backend_item_idx: HashMap::new(),
+            pending_handoff: None,
+            checkpoints: Vec::new(),
+            unified_id: "uid-worker".into(),
+            items: vec![ChatItem::User {
+                text: "Run refactor".into(),
+            }],
+            is_streaming: true,
+            unread_done: false,
+            waiting_permission: false,
+            pi_state: PiState::default(),
+            total_tokens: TokenUsage::default(),
+        });
+
+        app.handle_rpc_event_for(
+            "s2",
+            RpcEvent::PermissionRequest {
+                request_id: json!(42),
+                tool_name: "bash".into(),
+                detail: "rm -rf build".into(),
+                allow_option_id: "allow_once".into(),
+            },
+        );
+        // Duplicate request_id for same session does not double-queue
+        app.handle_rpc_event_for(
+            "s2",
+            RpcEvent::PermissionRequest {
+                request_id: json!(42),
+                tool_name: "bash".into(),
+                detail: "rm -rf build".into(),
+                allow_option_id: "allow_once".into(),
+            },
+        );
+
+        assert_eq!(app.attention_summary(), (1, 0));
+        assert!(app.live_sessions[0].waiting_permission);
+
+        app.jump_to_next_attention();
+        assert_eq!(app.active_session_key, "s2");
+        assert_eq!(app.attention_summary(), (0, 0));
+        assert!(!app.live_sessions[0].waiting_permission);
+        assert!(matches!(
+            app.modal,
+            ActiveModal::PermissionPrompt {
+                ref tool_name,
+                ref allow_option_id,
+                ..
+            } if tool_name == "bash" && allow_option_id == "allow_once"
+        ));
     }
 }

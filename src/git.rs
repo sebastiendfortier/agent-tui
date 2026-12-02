@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
-use std::io::Read;
+use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CKPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct DiffFile {
@@ -344,6 +348,133 @@ pub fn unstage_file(cwd: &Path, path: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct DiffHunk {
+    #[allow(dead_code)]
+    pub header: String,
+    pub patch: String,
+}
+
+/// Collect working tree diff (`git diff HEAD`, or `git diff --cached` on unborn HEAD), truncated to `max_bytes`.
+pub fn working_tree_diff(cwd: &Path, max_bytes: usize) -> String {
+    let root = git_root_or_cwd(cwd);
+    let args: [&str; 2] = if git_has_head(&root) {
+        ["diff", "HEAD"]
+    } else {
+        ["diff", "--cached"]
+    };
+    let Ok(out) = Command::new("git").args(args).current_dir(&root).output() else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.len() <= max_bytes {
+        return text.trim_end().to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…(truncated)", text[..end].trim_end())
+}
+
+/// Split a single-file unified diff into standalone patches, one per `@@ ... @@` hunk.
+pub fn parse_unified_hunks(raw_diff: &str) -> Vec<DiffHunk> {
+    let mut file_header: Vec<&str> = Vec::new();
+    let mut hunks: Vec<DiffHunk> = Vec::new();
+    let mut cur_header: Option<String> = None;
+    let mut cur_body: Vec<&str> = Vec::new();
+
+    let flush_hunk = |header_lines: &[&str],
+                      cur_header: &mut Option<String>,
+                      cur_body: &mut Vec<&str>,
+                      hunks: &mut Vec<DiffHunk>| {
+        if let Some(hdr) = cur_header.take() {
+            let mut patch = String::new();
+            for h in header_lines {
+                patch.push_str(h);
+                patch.push('\n');
+            }
+            for l in cur_body.drain(..) {
+                patch.push_str(l);
+                patch.push('\n');
+            }
+            hunks.push(DiffHunk { header: hdr, patch });
+        }
+    };
+
+    for line in raw_diff.lines() {
+        if line.starts_with("@@") {
+            flush_hunk(&file_header, &mut cur_header, &mut cur_body, &mut hunks);
+            cur_header = Some(line.to_string());
+            cur_body.push(line);
+        } else if cur_header.is_some() {
+            if line.starts_with("diff --git ") {
+                flush_hunk(&file_header, &mut cur_header, &mut cur_body, &mut hunks);
+                file_header.clear();
+                file_header.push(line);
+            } else {
+                cur_body.push(line);
+            }
+        } else {
+            file_header.push(line);
+        }
+    }
+    flush_hunk(&file_header, &mut cur_header, &mut cur_body, &mut hunks);
+    hunks
+}
+
+/// Read unstaged hunks for `path` (`git diff -- <path>`).
+pub fn file_unstaged_hunks(cwd: &Path, path: &str) -> Vec<DiffHunk> {
+    let root = git_root_or_cwd(cwd);
+    let Ok(out) = Command::new("git")
+        .args(["diff", "--", path])
+        .current_dir(&root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_unified_hunks(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Apply a single-hunk unified patch (`cached` = stage into index, `reverse` = revert in working tree).
+pub fn apply_hunk_patch(cwd: &Path, patch: &str, cached: bool, reverse: bool) -> Result<()> {
+    let root = git_root_or_cwd(cwd);
+    let mut cmd = Command::new("git");
+    cmd.arg("apply");
+    if cached {
+        cmd.arg("--cached");
+    }
+    if reverse {
+        cmd.arg("-R");
+    }
+    cmd.args(["--unidiff-zero", "-"])
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("Failed to execute `git apply`")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .context("Failed to write patch to `git apply`")?;
+    }
+    let out = child
+        .wait_with_output()
+        .context("Failed while waiting for `git apply`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        anyhow::bail!("git apply failed: {stderr}");
+    }
+    Ok(())
+}
+
 /// Stage all changes (`git add -A`).
 pub fn stage_all(cwd: &Path) -> Result<()> {
     let root = git_root_or_cwd(cwd);
@@ -431,6 +562,150 @@ pub fn format_diff_review_comment(file: &str, diff_line: Option<&str>, comment: 
         Some(line) => format!("[Review on @{file} | `{line}`]: {c}\n"),
         None => format!("[Review on @{file}]: {c}\n"),
     }
+}
+
+fn temp_checkpoint_index_path() -> PathBuf {
+    let seq = CKPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "agent-tui-ckpt-idx-{}-{nanos}-{seq}",
+        std::process::id()
+    ))
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Snapshot current working tree + untracked non-ignored files into an isolated git tree object
+/// without touching `.git/index`, branches, or git stash.
+pub fn create_checkpoint(cwd: &Path) -> Result<String> {
+    let root = git_repo_root(cwd).context("Not inside a git repository")?;
+    let tmp_idx = temp_checkpoint_index_path();
+    let _guard = TempFileGuard(tmp_idx.clone());
+
+    if git_has_head(&root) {
+        let rt = Command::new("git")
+            .args(["read-tree", "HEAD"])
+            .env("GIT_INDEX_FILE", &tmp_idx)
+            .current_dir(&root)
+            .output()
+            .context("Failed to execute `git read-tree HEAD`")?;
+        if !rt.status.success() {
+            let stderr = String::from_utf8_lossy(&rt.stderr).trim().to_string();
+            anyhow::bail!("git read-tree HEAD failed: {stderr}");
+        }
+    }
+
+    let add = Command::new("git")
+        .args(["add", "-A"])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .current_dir(&root)
+        .output()
+        .context("Failed to execute `git add -A` for checkpoint")?;
+    if !add.status.success() {
+        let stderr = String::from_utf8_lossy(&add.stderr).trim().to_string();
+        anyhow::bail!("git add -A failed: {stderr}");
+    }
+
+    let wt = Command::new("git")
+        .args(["write-tree"])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .current_dir(&root)
+        .output()
+        .context("Failed to execute `git write-tree`")?;
+    if !wt.status.success() {
+        let stderr = String::from_utf8_lossy(&wt.stderr).trim().to_string();
+        anyhow::bail!("git write-tree failed: {stderr}");
+    }
+    let tree_oid = String::from_utf8_lossy(&wt.stdout).trim().to_string();
+    if tree_oid.is_empty() {
+        anyhow::bail!("git write-tree returned empty tree OID");
+    }
+    Ok(tree_oid)
+}
+
+/// Restore non-ignored working-tree files to the exact snapshot stored in `tree_oid`.
+/// Never touches `.git/` or gitignored build directories (`target/`, `dist/`).
+pub fn restore_checkpoint(cwd: &Path, tree_oid: &str) -> Result<()> {
+    let root = git_repo_root(cwd).context("Not inside a git repository")?;
+    let tree_out = Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", "-z", tree_oid])
+        .current_dir(&root)
+        .output()
+        .context("Failed to execute `git ls-tree`")?;
+    if !tree_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tree_out.stderr).trim().to_string();
+        anyhow::bail!("git ls-tree failed: {stderr}");
+    }
+    let mut keep_paths: HashSet<String> = HashSet::new();
+    for entry in tree_out.stdout.split(|&b| b == 0) {
+        if !entry.is_empty() {
+            keep_paths.insert(String::from_utf8_lossy(entry).into_owned());
+        }
+    }
+
+    let cur_out = Command::new("git")
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .current_dir(&root)
+        .output()
+        .context("Failed to execute `git ls-files`")?;
+    if !cur_out.status.success() {
+        let stderr = String::from_utf8_lossy(&cur_out.stderr).trim().to_string();
+        anyhow::bail!("git ls-files failed: {stderr}");
+    }
+    for entry in cur_out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(entry);
+        if !keep_paths.contains(rel.as_ref()) {
+            let full = root.join(rel.as_ref());
+            if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    let _ = std::fs::remove_file(&full);
+                }
+            }
+        }
+    }
+
+    let tmp_idx = temp_checkpoint_index_path();
+    let _guard = TempFileGuard(tmp_idx.clone());
+    let rt = Command::new("git")
+        .args(["read-tree", tree_oid])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .current_dir(&root)
+        .output()
+        .context("Failed to execute `git read-tree`")?;
+    if !rt.status.success() {
+        let stderr = String::from_utf8_lossy(&rt.stderr).trim().to_string();
+        anyhow::bail!("git read-tree failed: {stderr}");
+    }
+    if !keep_paths.is_empty() {
+        let co = Command::new("git")
+            .args(["checkout-index", "-a", "-f"])
+            .env("GIT_INDEX_FILE", &tmp_idx)
+            .current_dir(&root)
+            .output()
+            .context("Failed to execute `git checkout-index`")?;
+        if !co.status.success() {
+            let stderr = String::from_utf8_lossy(&co.stderr).trim().to_string();
+            anyhow::bail!("git checkout-index failed: {stderr}");
+        }
+    }
+    Ok(())
 }
 
 pub fn collect_git_snapshot(cwd: &Path) -> GitSnapshot {
@@ -842,6 +1117,87 @@ mod tests {
         );
         let without_line = format_diff_review_comment("src/app.rs", None, "looks good");
         assert_eq!(without_line, "[Review on @src/app.rs]: looks good\n");
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn checkpoint_create_and_restore_preserves_index_and_reverts_files() {
+        let (sandbox, repo) = temp_repo("ckpt", true);
+        // Edit tracked file and create a pre-existing untracked file
+        fs::write(repo.join("hello.txt"), "checkpoint tracked state\n").unwrap();
+        fs::write(repo.join("keep_untracked.txt"), "keep me\n").unwrap();
+
+        let tree_oid = create_checkpoint(&repo).expect("checkpoint tree created");
+        assert!(!tree_oid.is_empty());
+
+        // Real git index must remain clean (no staged changes leaked from checkpoint!)
+        let idx_diff = Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&idx_diff.stdout).trim().is_empty(),
+            "checkpoint must not pollute .git/index"
+        );
+
+        // Mutate tracked file, remove keep_untracked, and add a post-checkpoint file
+        fs::write(repo.join("hello.txt"), "bad post-turn edit\n").unwrap();
+        fs::remove_file(repo.join("keep_untracked.txt")).unwrap();
+        fs::write(repo.join("post_turn.txt"), "should vanish\n").unwrap();
+
+        restore_checkpoint(&repo, &tree_oid).expect("restore checkpoint");
+        assert_eq!(
+            fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "checkpoint tracked state\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("keep_untracked.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(!repo.join("post_turn.txt").exists());
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn parse_and_apply_hunk_patch_stages_and_discards_single_hunk() {
+        let (sandbox, repo) = temp_repo("hunk-apply", true);
+        let initial: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        fs::write(repo.join("multi.txt"), &initial).unwrap();
+        stage_file(&repo, "multi.txt").unwrap();
+        git_commit(&repo, "add multi").unwrap();
+
+        // Create 2 distinct hunks (line 2 and line 28)
+        let mut lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+        lines[1] = "line 2 hunk-one".to_string();
+        lines[27] = "line 28 hunk-two".to_string();
+        fs::write(repo.join("multi.txt"), format!("{}\n", lines.join("\n"))).unwrap();
+
+        let hunks = file_unstaged_hunks(&repo, "multi.txt");
+        assert_eq!(hunks.len(), 2, "expected 2 separate hunks");
+
+        // Stage only hunk 1
+        apply_hunk_patch(&repo, &hunks[0].patch, true, false).expect("stage hunk 1");
+        let cached = Command::new("git")
+            .args(["diff", "--cached", "--", "multi.txt"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let cached_str = String::from_utf8_lossy(&cached.stdout);
+        assert!(cached_str.contains("hunk-one"));
+        assert!(!cached_str.contains("hunk-two"));
+
+        // Discard remaining unstaged hunk 2
+        let remaining = file_unstaged_hunks(&repo, "multi.txt");
+        assert_eq!(remaining.len(), 1);
+        apply_hunk_patch(&repo, &remaining[0].patch, false, true).expect("discard hunk 2");
+
+        let final_content = fs::read_to_string(repo.join("multi.txt")).unwrap();
+        assert!(final_content.contains("line 2 hunk-one"));
+        assert!(!final_content.contains("hunk-two"));
+        assert!(final_content.contains("line 28\n"));
 
         let _ = fs::remove_dir_all(&sandbox);
     }
