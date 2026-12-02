@@ -137,6 +137,13 @@ pub fn scan_workspace_groups(
                             fs::canonicalize(&summary.cwd).unwrap_or_else(|_| summary.cwd.clone());
                         if let Some(slot) = by_cwd.get_mut(&canon) {
                             slot.push(summary);
+                        } else if let Some(main_root) = crate::git::git_main_repo_root(&canon) {
+                            let canon_main = fs::canonicalize(&main_root).unwrap_or(main_root);
+                            if let Some(slot) = by_cwd.get_mut(&canon_main) {
+                                summary.worktree_path = Some(canon);
+                                summary.cwd = canon_main;
+                                slot.push(summary);
+                            }
                         }
                     }
                 }
@@ -154,8 +161,9 @@ pub fn scan_workspace_groups(
             // Avoid duplicating a Pi session if its native JSONL is already listed
             let dup_pi = sess.backend == BackendKind::Pi
                 && sess.backend_session_id.as_ref().is_some_and(|bsid| {
-                    slot.iter()
-                        .any(|existing| existing.path.display().to_string() == *bsid)
+                    slot.iter().any(|existing| {
+                        existing.path.display().to_string() == *bsid || existing.id == *bsid
+                    })
                 });
             if dup_pi {
                 continue;
@@ -287,7 +295,7 @@ fn parse_session_summary(path: &Path) -> Option<SessionSummary> {
 
     let title = custom_name
         .or(first_user_text)
-        .unwrap_or_else(|| format!("Session {}", &id[..id.len().min(8)]));
+        .unwrap_or_else(|| format!("Session {}", truncate_chars(&id, 8)));
 
     Some(SessionSummary {
         id,

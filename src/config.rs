@@ -71,6 +71,7 @@ impl PermissionPolicy {
         }
     }
 
+    #[allow(dead_code)]
     pub fn parse_name(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
             "turbo" | "full" | "auto" | "full_auto" | "full-auto" | "yolo" => Some(Self::FullAuto),
@@ -140,43 +141,79 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        if let Ok(p) = std::env::var("AGENT_TUI_CONFIG_PATH") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p);
-            }
-        }
         #[cfg(test)]
         {
-            std::env::temp_dir()
-                .join(format!("agent-tui-test-cfg-{}", std::process::id()))
-                .join("config.json")
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static THREAD_SEQ: AtomicU64 = AtomicU64::new(0);
+            thread_local! {
+                static TEST_CFG_PATH: PathBuf = {
+                    let seq = THREAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                    std::env::temp_dir()
+                        .join(format!("agent-tui-test-cfg-{}-{seq}", std::process::id()))
+                        .join("config.json")
+                };
+            }
+            TEST_CFG_PATH.with(|p| p.clone())
         }
         #[cfg(not(test))]
-        dirs::config_dir()
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".config")
-            })
-            .join("agent-tui")
-            .join("config.json")
+        {
+            if let Ok(p) = std::env::var("AGENT_TUI_CONFIG_PATH") {
+                if !p.trim().is_empty() {
+                    return crate::external::expand_tilde(&p);
+                }
+            }
+            dirs::config_dir()
+                .unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join(".config")
+                })
+                .join("agent-tui")
+                .join("config.json")
+        }
     }
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                if cfg.default_model.trim().is_empty() {
+                    cfg.default_model = default_model_from_env();
+                }
+                cfg
+            }
+            Err(_) => {
+                // Preserve corrupt config so subsequent saves do not silently destroy it
+                let backup =
+                    path.with_extension(format!("json.corrupt.{}", chrono::Utc::now().timestamp()));
+                let _ = fs::copy(&path, &backup);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        if fs::write(&tmp, &json).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -198,7 +235,10 @@ pub struct CustomizationsSnapshot {
 
 pub fn pi_agent_dir() -> PathBuf {
     if let Ok(d) = std::env::var("PI_CODING_AGENT_DIR") {
-        return PathBuf::from(d);
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            return crate::external::expand_tilde(trimmed);
+        }
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))

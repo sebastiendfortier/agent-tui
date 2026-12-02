@@ -27,44 +27,57 @@ pub fn parse_schedule_spec(raw: &str) -> Result<(Duration, bool, String)> {
         bail!("Usage: /schedule [every] <10s|5m|2h|1d> <prompt>");
     }
 
-    let (recurring, rest) = if let Some(after) = trimmed.strip_prefix("every ") {
-        (true, after.trim())
-    } else if let Some(after) = trimmed.strip_prefix("EVERY ") {
-        (true, after.trim())
-    } else {
-        (false, trimmed)
+    let (recurring, rest) = {
+        let mut iter = trimmed.splitn(2, char::is_whitespace);
+        let first = iter.next().unwrap_or("");
+        if first.eq_ignore_ascii_case("every") {
+            (true, iter.next().unwrap_or("").trim())
+        } else {
+            (false, trimmed)
+        }
     };
 
     let mut parts = rest.splitn(2, char::is_whitespace);
     let dur_token = parts.next().unwrap_or("").trim();
     let prompt = parts.next().unwrap_or("").trim().to_string();
     if prompt.is_empty() {
-        bail!("Missing prompt. Example: /schedule 15m run tests");
+        bail!("Missing prompt. Example: 15m run tests");
     }
 
     let duration = parse_duration_token(dur_token)?;
     Ok((duration, recurring, prompt))
 }
 
+const MAX_SCHEDULE_SECS: u64 = 365 * 86400;
+
 pub fn parse_duration_token(token: &str) -> Result<Duration> {
     let t = token.trim().to_lowercase();
-    if t.len() < 2 {
+    let unit = t
+        .chars()
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("Invalid duration `{token}` (use e.g. 30s, 5m, 2h, 1d)"))?;
+    let split_idx = t.len().saturating_sub(unit.len_utf8());
+    if split_idx == 0 {
         bail!("Invalid duration `{token}` (use e.g. 30s, 5m, 2h, 1d)");
     }
-    let (num_str, unit) = t.split_at(t.len() - 1);
+    let num_str = &t[..split_idx];
     let val: u64 = num_str
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid number in duration `{token}`"))?;
     if val == 0 {
         bail!("Duration must be greater than zero");
     }
-    let secs = match unit {
-        "s" => val,
-        "m" => val.saturating_mul(60),
-        "h" => val.saturating_mul(3600),
-        "d" => val.saturating_mul(86400),
+    let mult = match unit {
+        's' => 1u64,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
         _ => bail!("Unknown duration unit `{unit}` (use s, m, h, or d)"),
     };
+    let secs = val
+        .checked_mul(mult)
+        .filter(|&s| s <= MAX_SCHEDULE_SECS)
+        .ok_or_else(|| anyhow::anyhow!("Duration `{token}` is too large (max 365d)"))?;
     Ok(Duration::from_secs(secs))
 }
 
@@ -101,12 +114,14 @@ impl Scheduler {
     ) -> usize {
         self.next_id += 1;
         let id = self.next_id;
+        let safe_dur = duration.min(Duration::from_secs(MAX_SCHEDULE_SECS));
+        let next_run = now.checked_add(safe_dur).unwrap_or(now);
         self.tasks.push(ScheduledTask {
             id,
             prompt,
-            interval: duration,
+            interval: safe_dur,
             recurring,
-            next_run: now + duration,
+            next_run,
             runs_completed: 0,
         });
         id
@@ -140,14 +155,24 @@ impl Scheduler {
         &self.tasks
     }
 
-    /// Pop the next single due task at `now` (at most one per tick so prompts don't collide).
+    /// Pop the next single due task at `now` (earliest `next_run` first so tasks don't starve).
     pub fn take_due(&mut self, now: Instant) -> Option<(usize, String, bool)> {
-        let idx = self.tasks.iter().position(|t| now >= t.next_run)?;
+        let (idx, _) = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| now >= t.next_run)
+            .min_by_key(|(_, t)| t.next_run)?;
         let (id, prompt, recurring) = {
             let t = &mut self.tasks[idx];
             t.runs_completed += 1;
             if t.recurring {
-                t.next_run = now + t.interval;
+                // Advance cleanly past `now` without unbounded drift
+                let mut next = t.next_run.checked_add(t.interval).unwrap_or(now);
+                if next <= now {
+                    next = now.checked_add(t.interval).unwrap_or(now);
+                }
+                t.next_run = next;
             }
             (t.id, t.prompt.clone(), t.recurring)
         };
@@ -210,8 +235,14 @@ mod tests {
         assert!(parse_schedule_spec("").is_err());
         assert!(parse_schedule_spec("0m hello").is_err());
         assert!(parse_schedule_spec("5x hello").is_err());
+        assert!(parse_schedule_spec("5é hello").is_err());
+        assert!(parse_schedule_spec("999999999999999d hello").is_err());
         assert!(parse_schedule_spec("10m").is_err());
         assert!(parse_schedule_spec("every 10m   ").is_err());
+        let (d, rec, p) = parse_schedule_spec("Every 5m mixed case").unwrap();
+        assert_eq!(d, Duration::from_secs(300));
+        assert!(rec);
+        assert_eq!(p, "mixed case");
     }
 
     #[test]

@@ -54,28 +54,59 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             editor_area,
         );
     } else {
+        use unicode_width::UnicodeWidthChar;
         let select = app.composer_select;
         let width = editor_area.width.max(1) as usize;
+        let mut cursor_row: usize = 0;
+        let mut cursor_col: usize = 0;
+        for ch in app.input[..app.cursor.min(app.input.len())].chars() {
+            if ch == '\n' {
+                cursor_row += 1;
+                cursor_col = 0;
+            } else {
+                let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+                if cursor_col + cw > width && cursor_col > 0 {
+                    cursor_row += 1;
+                    cursor_col = 0;
+                }
+                cursor_col += cw;
+                if cursor_col >= width {
+                    cursor_row += 1;
+                    cursor_col = 0;
+                }
+            }
+        }
         let mut lines = Vec::new();
         let mut row = String::new();
-        let flush = |row: &mut String, lines: &mut Vec<String>| {
+        let mut row_w = 0usize;
+        let flush = |row: &mut String, row_w: &mut usize, lines: &mut Vec<String>| {
             lines.push(std::mem::take(row));
+            *row_w = 0;
         };
         for ch in app.input.chars() {
             if ch == '\n' {
-                flush(&mut row, &mut lines);
+                flush(&mut row, &mut row_w, &mut lines);
                 continue;
             }
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+            if row_w + cw > width && !row.is_empty() {
+                flush(&mut row, &mut row_w, &mut lines);
+            }
             row.push(ch);
-            if row.chars().count() >= width {
-                flush(&mut row, &mut lines);
+            row_w += cw;
+            if row_w >= width {
+                flush(&mut row, &mut row_w, &mut lines);
             }
         }
         if !row.is_empty() || lines.is_empty() {
             lines.push(row);
         }
+        let view_h = editor_area.height.max(1) as usize;
+        let scroll = cursor_row.saturating_sub(view_h.saturating_sub(1));
         let rendered: Vec<Line<'static>> = lines
             .into_iter()
+            .skip(scroll)
+            .take(view_h)
             .enumerate()
             .map(|(i, text)| {
                 let y = editor_area.y + i as u16;
@@ -94,24 +125,33 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Place terminal cursor accurately when composer is focused
     if focused && app.modal == crate::app::ActiveModal::None {
-        let before = &app.input[..app.cursor];
-        let mut row: u16 = 0;
-        let mut col: u16 = 0;
-        let max_w = editor_area.width.max(1);
+        use unicode_width::UnicodeWidthChar;
+        let before = &app.input[..app.cursor.min(app.input.len())];
+        let mut row: usize = 0;
+        let mut col: usize = 0;
+        let max_w = editor_area.width.max(1) as usize;
         for ch in before.chars() {
             if ch == '\n' {
                 row += 1;
                 col = 0;
             } else {
-                col += 1;
+                let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+                if col + cw > max_w && col > 0 {
+                    row += 1;
+                    col = 0;
+                }
+                col += cw;
                 if col >= max_w {
                     row += 1;
                     col = 0;
                 }
             }
         }
-        let cx = editor_area.x + col.min(editor_area.width.saturating_sub(1));
-        let cy = editor_area.y + row.min(editor_area.height.saturating_sub(1));
+        let view_h = editor_area.height.max(1) as usize;
+        let scroll = row.saturating_sub(view_h.saturating_sub(1));
+        let vis_row = row.saturating_sub(scroll) as u16;
+        let cx = editor_area.x + (col as u16).min(editor_area.width.saturating_sub(1));
+        let cy = editor_area.y + vis_row.min(editor_area.height.saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
 
@@ -145,29 +185,30 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
         " Send ↵ "
     };
 
+    use unicode_width::UnicodeWidthStr;
     let mut x = area.x;
-    let backend_w = backend_txt.chars().count() as u16;
+    let backend_w = UnicodeWidthStr::width(backend_txt.as_str()) as u16;
     app.hits.backend_pill = Rect::new(x, area.y, backend_w, 1);
     x += backend_w + 1;
 
-    let mode_w = mode_txt.chars().count() as u16;
+    let mode_w = UnicodeWidthStr::width(mode_txt.as_str()) as u16;
     app.hits.mode_pill = Rect::new(x, area.y, mode_w, 1);
     x += mode_w + 1;
 
-    let model_w = model_txt.chars().count() as u16;
+    let model_w = UnicodeWidthStr::width(model_txt.as_str()) as u16;
     app.hits.model_pill = Rect::new(x, area.y, model_w, 1);
     x += model_w;
 
     if show_think {
         x += 1;
-        let think_w = think_txt.chars().count() as u16;
+        let think_w = UnicodeWidthStr::width(think_txt.as_str()) as u16;
         app.hits.thinking_pill = Rect::new(x, area.y, think_w, 1);
         x += think_w;
     } else {
         app.hits.thinking_pill = Rect::default();
     }
 
-    let send_w = send_txt.chars().count() as u16;
+    let send_w = UnicodeWidthStr::width(send_txt) as u16;
     let send_x = area.x + area.width.saturating_sub(send_w);
     app.hits.send_pill = Rect::new(send_x, area.y, send_w, 1);
 
@@ -224,21 +265,31 @@ fn render_toolbar(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-pub fn render_completions(frame: &mut Frame, app: &App) {
+pub fn render_completions(frame: &mut Frame, app: &mut App) {
     let comp = app.hits.composer_rect;
     if comp.width < 20 || comp.y < 4 {
         return;
     }
 
-    let h = (app.completion_items.len() as u16 + 2).min(10).min(comp.y);
-    let w = comp.width.min(56);
+    let max_visible = (comp.y.saturating_sub(2) as usize).clamp(1, 10);
+    let visible_count = app.completion_items.len().min(max_visible);
+    let h = (visible_count as u16 + 2).min(comp.y);
+    let w = comp.width.saturating_sub(2).clamp(18, 64);
     let popup = Rect::new(comp.x + 1, comp.y.saturating_sub(h), w, h);
+    app.hits.completion_rect = popup;
 
     frame.render_widget(Clear, popup);
 
     let title = match app.completion_trigger {
-        Some((_, '@')) => " Mention File (Tab to insert) ",
-        _ => " Slash Commands (Tab to insert) ",
+        Some((_, '@')) => format!(
+            " Mention File ({}) — Tab/Enter insert ",
+            app.completion_items.len()
+        ),
+        _ => format!(
+            " {} Slash Commands ({}) — Tab/Enter insert ",
+            app.backend.badge(),
+            app.completion_items.len()
+        ),
     };
 
     let block = Block::default()
@@ -251,37 +302,53 @@ pub fn render_completions(frame: &mut Frame, app: &App) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let lines: Vec<Line<'static>> = app
+    let view_h = inner.height as usize;
+    let total = app.completion_items.len();
+    let scroll = if total > view_h && view_h > 0 {
+        let sel = app.completion_selected.min(total.saturating_sub(1));
+        sel.saturating_sub(view_h.saturating_sub(1))
+            .min(total.saturating_sub(view_h))
+    } else {
+        0
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(view_h);
+    for (row_offset, (i, (label, desc))) in app
         .completion_items
         .iter()
         .enumerate()
-        .map(|(i, (label, desc))| {
-            let selected = i == app.completion_selected;
-            let bg = if selected {
-                Theme::selection_bg()
-            } else {
-                Theme::card_bg()
-            };
-            Line::from(vec![
-                Span::styled(
-                    format!(" {label} "),
-                    Style::default()
-                        .fg(if selected {
-                            Theme::accent()
-                        } else {
-                            Theme::text()
-                        })
-                        .bg(bg)
-                        .add_modifier(if selected {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                ),
-                Span::styled(desc.clone(), Style::default().fg(Theme::muted()).bg(bg)),
-            ])
-        })
-        .collect();
+        .skip(scroll)
+        .take(view_h)
+        .enumerate()
+    {
+        app.hits
+            .completion_rows
+            .push((inner.y + row_offset as u16, i));
+        let selected = i == app.completion_selected;
+        let bg = if selected {
+            Theme::selection_bg()
+        } else {
+            Theme::card_bg()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {label} "),
+                Style::default()
+                    .fg(if selected {
+                        Theme::accent()
+                    } else {
+                        Theme::text()
+                    })
+                    .bg(bg)
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(desc.clone(), Style::default().fg(Theme::muted()).bg(bg)),
+        ]));
+    }
 
     frame.render_widget(Paragraph::new(lines), inner);
 }

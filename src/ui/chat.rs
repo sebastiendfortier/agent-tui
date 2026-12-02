@@ -439,7 +439,11 @@ pub(crate) fn highlight_line(
         0
     };
     let end = if y == y1 {
-        x1.saturating_sub(origin_x).saturating_add(1)
+        if x1 < origin_x {
+            0
+        } else {
+            x1.saturating_sub(origin_x).saturating_add(1)
+        }
     } else {
         u16::MAX
     };

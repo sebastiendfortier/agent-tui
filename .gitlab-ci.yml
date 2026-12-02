@@ -1,7 +1,6 @@
 stages:
   - test
   - build
-  - deploy
 
 workflow:
   rules:
@@ -37,15 +36,17 @@ variables:
 
 lint-and-test:
   stage: test
+  interruptible: true
   before_script:
     - *setup_toolchain
   script:
     - cargo fmt --check
-    - cargo clippy --all-targets -- -D warnings
-    - cargo test
+    - cargo clippy --locked --all-targets -- -D warnings
+    - cargo test --locked
 
 build-static-musl:
   stage: build
+  interruptible: true
   needs: ["lint-and-test"]
   before_script:
     - *setup_toolchain

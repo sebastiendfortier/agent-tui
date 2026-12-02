@@ -154,34 +154,35 @@ fn render_top_bar(frame: &mut Frame, app: &mut App, area: Rect) {
     let cust_btn = " ⚙ Customize ";
     let help_btn = " ? Help ";
 
-    let right_len = tok_str.chars().count()
-        + if show_perm {
-            perm_btn.chars().count() + 1
-        } else {
-            0
-        }
-        + mouse_btn.chars().count()
-        + cust_btn.chars().count()
-        + help_btn.chars().count()
-        + 3;
-    let left_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    use unicode_width::UnicodeWidthStr;
+    let tok_w = UnicodeWidthStr::width(tok_str.as_str());
+    let perm_w = UnicodeWidthStr::width(perm_btn.as_str());
+    let mouse_w = UnicodeWidthStr::width(mouse_btn);
+    let cust_w = UnicodeWidthStr::width(cust_btn);
+    let help_w = UnicodeWidthStr::width(help_btn);
+
+    let right_len = tok_w + if show_perm { perm_w + 1 } else { 0 } + mouse_w + cust_w + help_w + 2;
+    let left_len: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
     let pad = (area.width as usize).saturating_sub(left_len + right_len);
 
-    let mut rx = area.x + (left_len + pad + tok_str.chars().count()) as u16;
+    let mut rx = area.x + (left_len + pad + tok_w) as u16;
     if show_perm {
-        let pw = perm_btn.chars().count() as u16;
+        let pw = perm_w as u16;
         app.hits.perm_badge_btn = Rect::new(rx, area.y, pw, 1);
         rx += pw + 1;
     } else {
         app.hits.perm_badge_btn = Rect::default();
     }
-    let mw = mouse_btn.chars().count() as u16;
+    let mw = mouse_w as u16;
     app.hits.mouse_toggle_btn = Rect::new(rx, area.y, mw, 1);
     rx += mw + 1;
-    let cw = cust_btn.chars().count() as u16;
+    let cw = cust_w as u16;
     app.hits.customize_btn = Rect::new(rx, area.y, cw, 1);
     rx += cw + 1;
-    let hw = help_btn.chars().count() as u16;
+    let hw = help_w as u16;
     app.hits.help_btn = Rect::new(rx, area.y, hw, 1);
 
     spans.push(Span::raw(" ".repeat(pad)));
@@ -237,8 +238,10 @@ fn render_body(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_left = app.show_sidebar && area.width >= 70;
     let show_right = app.show_inspector && area.width >= 95;
 
-    let left_w = app.sidebar_width.clamp(18, (area.width * 55) / 100);
-    let right_w = app.inspector_width.clamp(24, (area.width * 75) / 100);
+    let max_left = ((u32::from(area.width) * 55) / 100) as u16;
+    let max_right = ((u32::from(area.width) * 75) / 100) as u16;
+    let left_w = app.sidebar_width.clamp(18, max_left.max(18));
+    let right_w = app.inspector_width.clamp(24, max_right.max(24));
 
     if show_left {
         constraints.push(Constraint::Length(left_w));
@@ -875,11 +878,18 @@ mod tests {
                 assert_eq!(app.hits.perm_badge_btn, Rect::default());
                 assert!(!live_screen.contains("Turbo"));
             }
-            if caps.supports_thinking() {
+            if !app.active_thinking_levels().is_empty() {
                 assert_ne!(app.hits.thinking_pill, Rect::default());
             } else {
                 assert_eq!(app.hits.thinking_pill, Rect::default());
             }
+        }
+
+        // Narrow terminal widths down to 10x5 must never panic (clamp regression)
+        for (w, h) in [(10, 5), (20, 8), (31, 12), (32, 12), (69, 20), (94, 24)] {
+            app.show_sidebar = true;
+            app.show_inspector = true;
+            let _ = render_to_string(&mut app, w, h);
         }
     }
 }

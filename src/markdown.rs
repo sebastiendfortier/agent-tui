@@ -218,40 +218,92 @@ fn parse_inline(line: &str) -> Vec<Span<'static>> {
     spans
 }
 
+/// Strip raw ANSI escape sequences & control characters so untrusted output never corrupts Ratatui.
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\t' {
+            out.push_str("    ");
+        } else if c == '\r' || (c.is_control() && c != '\n') {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let w = max_width.max(10);
-    if text.is_empty() {
+    let clean = sanitize_terminal_text(text);
+    if clean.is_empty() {
         return vec![String::new()];
     }
     let mut lines = Vec::new();
     let mut current = String::new();
-    let mut current_len = 0usize;
+    let mut current_w = 0usize;
 
-    for word in text.split_inclusive(' ') {
-        let word_len = word.chars().count();
-        if current_len + word_len <= w {
+    for word in clean.split_inclusive(' ') {
+        let word_w = UnicodeWidthStr::width(word);
+        if current_w + word_w <= w {
             current.push_str(word);
-            current_len += word_len;
-        } else if word_len > w {
+            current_w += word_w;
+        } else if word_w > w {
             if !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
-                current_len = 0;
+                current_w = 0;
             }
             let mut chunk = String::new();
+            let mut chunk_w = 0usize;
             for ch in word.chars() {
-                chunk.push(ch);
-                if chunk.chars().count() >= w {
+                let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+                if chunk_w + cw > w && !chunk.is_empty() {
                     lines.push(std::mem::take(&mut chunk));
+                    chunk_w = 0;
+                }
+                chunk.push(ch);
+                chunk_w += cw;
+                if chunk_w >= w {
+                    lines.push(std::mem::take(&mut chunk));
+                    chunk_w = 0;
                 }
             }
             if !chunk.is_empty() {
-                current_len = chunk.chars().count();
+                current_w = chunk_w;
                 current = chunk;
             }
         } else {
             lines.push(std::mem::take(&mut current));
             current = word.to_string();
-            current_len = word_len;
+            current_w = word_w;
         }
     }
     if !current.is_empty() {

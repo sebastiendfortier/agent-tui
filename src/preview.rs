@@ -3,6 +3,7 @@ use crate::theme::Theme;
 use ansi_to_tui::IntoText;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
@@ -131,10 +132,57 @@ pub fn generate_rich_preview(
         }
     }
 
-    // 5. Code & text -> bat --color=always
+    // 4.5. Regular-file & binary sniff BEFORE invoking `bat` (bounded read prevents OOM/FIFO hang)
+    let meta = match std::fs::metadata(&full) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => {
+            return (
+                "special".to_string(),
+                vec![Line::from(Span::styled(
+                    "(not a regular file)",
+                    Style::default().fg(Theme::muted()),
+                ))],
+            );
+        }
+        Err(e) => {
+            return (
+                "error".to_string(),
+                vec![Line::from(Span::styled(
+                    format!("(unreadable: {e})"),
+                    Style::default().fg(Theme::red()),
+                ))],
+            );
+        }
+    };
+    let total_size = meta.len();
+    let mut sample = Vec::new();
+    if let Ok(f) = std::fs::File::open(&full) {
+        let _ = std::io::Read::take(f, 256 * 1024).read_to_end(&mut sample);
+    }
+    if sample.is_empty() {
+        return (
+            "text".to_string(),
+            vec![Line::from(Span::styled(
+                "(empty file)",
+                Style::default().fg(Theme::muted()),
+            ))],
+        );
+    }
+    if sample.iter().take(8192).any(|&b| b == 0) {
+        return (
+            "binary".to_string(),
+            vec![Line::from(Span::styled(
+                format!("(binary file, {total_size} bytes)"),
+                Style::default().fg(Theme::muted()),
+            ))],
+        );
+    }
+
+    // 5. Code & text -> bat --no-config --color=always
     if tools.bat {
         if let Ok(out) = Command::new("bat")
             .args([
+                "--no-config",
                 "--color=always",
                 "--style=numbers",
                 "--paging=never",
@@ -142,6 +190,7 @@ pub fn generate_rich_preview(
                 ":250",
                 "--terminal-width",
                 &w.to_string(),
+                "--",
             ])
             .arg(&full)
             .output()
@@ -154,47 +203,26 @@ pub fn generate_rich_preview(
         }
     }
 
-    // Fallback: plain Rust reader with line numbers & binary detection
-    match std::fs::read(&full) {
-        Ok(bytes) => {
-            if bytes.iter().take(512).any(|&b| b == 0) {
-                (
-                    "binary".to_string(),
-                    vec![Line::from(Span::styled(
-                        format!("(binary file, {} bytes)", bytes.len()),
-                        Style::default().fg(Theme::muted()),
-                    ))],
-                )
-            } else {
-                let text = String::from_utf8_lossy(&bytes);
-                let lines: Vec<Line<'static>> = text
-                    .lines()
-                    .take(250)
-                    .enumerate()
-                    .map(|(i, l)| {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{:>4} ", i + 1),
-                                Style::default().fg(Theme::dim()).bg(Theme::code_bg()),
-                            ),
-                            Span::styled(
-                                l.to_string(),
-                                Style::default().fg(Theme::text_soft()).bg(Theme::code_bg()),
-                            ),
-                        ])
-                    })
-                    .collect();
-                ("text".to_string(), lines)
-            }
-        }
-        Err(e) => (
-            "error".to_string(),
-            vec![Line::from(Span::styled(
-                format!("(unreadable: {e})"),
-                Style::default().fg(Theme::red()),
-            ))],
-        ),
-    }
+    // Fallback: plain Rust reader with line numbers
+    let text = String::from_utf8_lossy(&sample);
+    let lines: Vec<Line<'static>> = text
+        .lines()
+        .take(250)
+        .enumerate()
+        .map(|(i, l)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{:>4} ", i + 1),
+                    Style::default().fg(Theme::dim()).bg(Theme::code_bg()),
+                ),
+                Span::styled(
+                    l.to_string(),
+                    Style::default().fg(Theme::text_soft()).bg(Theme::code_bg()),
+                ),
+            ])
+        })
+        .collect();
+    ("text".to_string(), lines)
 }
 
 fn ansi_bytes_to_lines(bytes: &[u8]) -> Option<Vec<Line<'static>>> {

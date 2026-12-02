@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -104,6 +105,41 @@ fn sanitize_slug(s: &str) -> String {
     }
 }
 
+/// Resolve the primary (main) repository root even when `cwd` is inside a linked worktree.
+pub fn git_main_repo_root(cwd: &Path) -> Option<PathBuf> {
+    let common = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(c) = common {
+        let p = PathBuf::from(&c);
+        if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            if let Some(parent) = p.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    git_repo_root(cwd)
+}
+
+fn git_branch_exists(repo_root: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .current_dir(repo_root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Create an isolated git worktree + dedicated branch for a parallel agent session.
 /// Worktrees are placed in `<repo_parent>/.agent-worktrees/<repo>-<slug>-<ts>` so they stay
 /// on the same filesystem (HPC-friendly, no $HOME quota issues) and never pollute `git status`.
@@ -112,7 +148,7 @@ pub fn create_session_worktree(
     base_branch: Option<&str>,
     label: &str,
 ) -> Result<WorktreeInfo> {
-    let repo_root = git_repo_root(repo_dir)
+    let repo_root = git_main_repo_root(repo_dir)
         .ok_or_else(|| anyhow::anyhow!("{} is not a git repository", repo_dir.display()))?;
     let canon_root = std::fs::canonicalize(&repo_root).unwrap_or(repo_root);
     let repo_name = canon_root
@@ -141,7 +177,7 @@ pub fn create_session_worktree(
         };
         let b = format!("agent/{suffix}");
         let p = wt_parent.join(format!("{repo_name}-{suffix}"));
-        if !p.exists() {
+        if !p.exists() && !git_branch_exists(&canon_root, &b) {
             break (b, p);
         }
         attempt += 1;
@@ -216,8 +252,15 @@ pub fn list_worktrees(repo_dir: &Path) -> Vec<WorktreeInfo> {
     result
 }
 
-/// Remove a linked session worktree and prune git worktree metadata.
+/// Remove a linked session worktree, prune metadata, and delete its `agent/*` branch.
 pub fn remove_session_worktree(repo_root: &Path, wt_path: &Path, force: bool) -> Result<()> {
+    let canon_wt = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    let wt_branch = list_worktrees(repo_root)
+        .into_iter()
+        .find(|w| std::fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone()) == canon_wt)
+        .map(|w| w.branch)
+        .filter(|b| b.starts_with("agent/"));
+
     let mut cmd = Command::new("git");
     cmd.args(["worktree", "remove"]);
     if force {
@@ -236,14 +279,35 @@ pub fn remove_session_worktree(repo_root: &Path, wt_path: &Path, force: bool) ->
         .args(["worktree", "prune"])
         .current_dir(repo_root)
         .output();
+    if let Some(branch) = wt_branch {
+        let del_flag = if force { "-D" } else { "-d" };
+        let _ = Command::new("git")
+            .args(["branch", del_flag, &branch])
+            .current_dir(repo_root)
+            .output();
+    }
     Ok(())
+}
+
+fn git_root_or_cwd(cwd: &Path) -> PathBuf {
+    git_repo_root(cwd).unwrap_or_else(|| cwd.to_path_buf())
+}
+
+fn git_has_head(root: &Path) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Stage a single file (`git add -- <path>`).
 pub fn stage_file(cwd: &Path, path: &str) -> Result<()> {
+    let root = git_root_or_cwd(cwd);
     let out = Command::new("git")
         .args(["add", "--", path])
-        .current_dir(cwd)
+        .current_dir(&root)
         .output()
         .context("Failed to execute `git add`")?;
     if !out.status.success() {
@@ -255,22 +319,26 @@ pub fn stage_file(cwd: &Path, path: &str) -> Result<()> {
 
 /// Unstage a single file (`git reset HEAD -- <path>`, falling back to `git rm --cached` on unborn HEAD).
 pub fn unstage_file(cwd: &Path, path: &str) -> Result<()> {
-    let out = Command::new("git")
-        .args(["reset", "HEAD", "--", path])
-        .current_dir(cwd)
-        .output()
-        .context("Failed to execute `git reset HEAD`")?;
-    if out.status.success() {
+    let root = git_root_or_cwd(cwd);
+    if !git_has_head(&root) {
+        let rm_out = Command::new("git")
+            .args(["rm", "--cached", "--", path])
+            .current_dir(&root)
+            .output()
+            .context("Failed to execute `git rm --cached`")?;
+        if !rm_out.status.success() {
+            let stderr = String::from_utf8_lossy(&rm_out.stderr).trim().to_string();
+            anyhow::bail!("unstage failed: {stderr}");
+        }
         return Ok(());
     }
-    // Fallback for repos with no commits yet (unborn HEAD)
-    let rm_out = Command::new("git")
-        .args(["rm", "--cached", "--", path])
-        .current_dir(cwd)
+    let out = Command::new("git")
+        .args(["reset", "HEAD", "--", path])
+        .current_dir(&root)
         .output()
-        .context("Failed to execute `git rm --cached`")?;
-    if !rm_out.status.success() {
-        let stderr = String::from_utf8_lossy(&rm_out.stderr).trim().to_string();
+        .context("Failed to execute `git reset HEAD`")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         anyhow::bail!("unstage failed: {stderr}");
     }
     Ok(())
@@ -278,9 +346,10 @@ pub fn unstage_file(cwd: &Path, path: &str) -> Result<()> {
 
 /// Stage all changes (`git add -A`).
 pub fn stage_all(cwd: &Path) -> Result<()> {
+    let root = git_root_or_cwd(cwd);
     let out = Command::new("git")
         .args(["add", "-A"])
-        .current_dir(cwd)
+        .current_dir(&root)
         .output()
         .context("Failed to execute `git add -A`")?;
     if !out.status.success() {
@@ -290,27 +359,41 @@ pub fn stage_all(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Discard unstaged changes for a single file (or delete if untracked).
+/// Discard staged and unstaged changes for a single file (or delete if untracked).
 pub fn discard_file_changes(cwd: &Path, path: &str, is_untracked: bool) -> Result<()> {
+    let root = git_root_or_cwd(cwd);
     if is_untracked {
-        let full = cwd.join(path);
-        if full.is_dir() {
-            std::fs::remove_dir_all(&full)
-                .with_context(|| format!("Failed to remove {}", full.display()))?;
-        } else if full.exists() {
-            std::fs::remove_file(&full)
-                .with_context(|| format!("Failed to remove {}", full.display()))?;
+        let full = root.join(path);
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if meta.file_type().is_symlink() || meta.is_file() {
+                std::fs::remove_file(&full)
+                    .with_context(|| format!("Failed to remove {}", full.display()))?;
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(&full)
+                    .with_context(|| format!("Failed to remove {}", full.display()))?;
+            }
         }
         return Ok(());
     }
-    let out = Command::new("git")
-        .args(["checkout", "--", path])
-        .current_dir(cwd)
+    if git_has_head(&root) {
+        let out = Command::new("git")
+            .args(["checkout", "HEAD", "--", path])
+            .current_dir(&root)
+            .output()
+            .context("Failed to execute `git checkout HEAD --`")?;
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+    // Newly staged file not present in HEAD: unstage and remove from working tree.
+    let rm_out = Command::new("git")
+        .args(["rm", "-f", "--", path])
+        .current_dir(&root)
         .output()
-        .context("Failed to execute `git checkout --`")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        anyhow::bail!("git checkout -- failed: {stderr}");
+        .context("Failed to execute `git rm -f --`")?;
+    if !rm_out.status.success() {
+        let stderr = String::from_utf8_lossy(&rm_out.stderr).trim().to_string();
+        anyhow::bail!("discard failed: {stderr}");
     }
     Ok(())
 }
@@ -351,67 +434,90 @@ pub fn format_diff_review_comment(file: &str, diff_line: Option<&str>, comment: 
 }
 
 pub fn collect_git_snapshot(cwd: &Path) -> GitSnapshot {
+    let Some(root) = git_repo_root(cwd) else {
+        return GitSnapshot::default();
+    };
     let branch = Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
+        .current_dir(&root)
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            // Brand-new repo with unborn HEAD
+            Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(&root)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
 
-    if branch.is_none() {
-        return GitSnapshot::default();
-    }
+    let is_worktree = is_git_worktree(&root);
 
-    let is_worktree = is_git_worktree(cwd);
-
-    let status_out = Command::new("git")
-        .args(["status", "--porcelain=v1", "-uall"])
-        .current_dir(cwd)
+    // Use `-z` (NUL-delimited, unquoted) so spaces, quotes, non-ASCII, and renames parse cleanly.
+    let status_bytes = Command::new("git")
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .current_dir(&root)
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .map(|o| o.stdout)
         .unwrap_or_default();
 
     let mut files = Vec::new();
     let mut total_added = 0usize;
     let mut total_removed = 0usize;
 
-    for line in status_out.lines().take(60) {
-        if line.len() < 4 {
+    let mut entries = status_bytes.split(|&b| b == 0).peekable();
+    while let Some(raw) = entries.next() {
+        if files.len() >= 60 {
+            break;
+        }
+        if raw.len() < 4 {
             continue;
         }
-        let xy = &line[..2];
-        let x_ch = xy.chars().next().unwrap_or(' ');
-        let y_ch = xy.chars().nth(1).unwrap_or(' ');
-        let staged = x_ch != ' ' && x_ch != '?';
-        let unstaged = y_ch != ' ' || xy == "??";
-
-        let code = xy.trim().to_string();
-        let path = line[3..].trim().trim_matches('"').to_string();
+        let x_ch = raw[0] as char;
+        let y_ch = raw[1] as char;
+        // For renames/copies (`R`/`C`), git emits a second NUL-terminated orig_path entry.
+        if matches!(x_ch, 'R' | 'C') || matches!(y_ch, 'R' | 'C') {
+            let _orig = entries.next();
+        }
+        let path = String::from_utf8_lossy(&raw[3..]).into_owned();
         if path.is_empty() {
             continue;
         }
+        let xy = format!("{x_ch}{y_ch}");
+        let is_unmerged = matches!(xy.as_str(), "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU");
+        let staged = !is_unmerged && x_ch != ' ' && x_ch != '?';
+        let unstaged = is_unmerged || y_ch != ' ' || xy == "??";
+        let code = xy.trim().to_string();
 
         let diff_text = if code == "??" {
-            // Untracked file: synthesize added lines preview
-            let full = cwd.join(&path);
-            std::fs::read_to_string(&full)
-                .ok()
-                .map(|c| {
-                    let mut out = vec![format!("+++ b/{path}")];
-                    for l in c.lines().take(120) {
-                        out.push(format!("+{l}"));
-                    }
-                    out
-                })
-                .unwrap_or_else(|| vec![format!("(new file: {path})")])
+            // Untracked file: bounded read so large logs/binaries never OOM.
+            let full = root.join(&path);
+            let mut buf = Vec::new();
+            let read_ok = std::fs::File::open(&full)
+                .and_then(|f| std::io::Read::take(f, 64 * 1024).read_to_end(&mut buf))
+                .is_ok();
+            if read_ok && !buf.iter().take(4096).any(|&b| b == 0) {
+                let c = String::from_utf8_lossy(&buf);
+                let mut out = vec![format!("+++ b/{path}")];
+                for l in c.lines().take(120) {
+                    out.push(format!("+{l}"));
+                }
+                out
+            } else {
+                vec![format!("(new file: {path})")]
+            }
         } else {
             let out = Command::new("git")
                 .args(["diff", "HEAD", "--", &path])
-                .current_dir(cwd)
+                .current_dir(&root)
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -420,7 +526,7 @@ pub fn collect_git_snapshot(cwd: &Path) -> GitSnapshot {
             if out.is_empty() {
                 let staged_out = Command::new("git")
                     .args(["diff", "--cached", "--", &path])
-                    .current_dir(cwd)
+                    .current_dir(&root)
                     .output()
                     .ok()
                     .filter(|o| o.status.success())

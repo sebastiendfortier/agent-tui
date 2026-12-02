@@ -2,6 +2,22 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.15] - 2026-12-02
+
+### Added
+- **Native agent slash commands in the composer (`/`)**: Typing `/` now lists strictly the active agent's native slash commands (Antigravity and OpenCode via ACP `available_commands_update`, Pi via `get_commands`), with scrolling and without intercepting or blocking agent commands on submit.
+- **Complete scrollable Command Palette (`Ctrl+K`)**: All `agent-tui` UI actions (switching agent CLI, new conversation, stop/abort, rename, archive, schedules, `$EDITOR`, worktree cleanup, mouse capture, terminal tab, thinking cycle) now live in a scrollable, mouse-clickable palette.
+- **Automated verification harness (`scripts/smoke-live.sh`)**: Runs `cargo fmt --check`, `cargo clippy --locked`, `cargo test --locked` (including matrix invariant and real-pipe protocol replay tests), plus live probes against installed `agy-cli`, `opencode`, `pi`, and `cursor-agent` CLIs.
+
+### Changed
+- **OpenCode migrated to native `opencode acp`**: Uses persistent ACP sessions with native slash commands, `effort` / `mode` / `model` config options, and `session/load` resume instead of one-shot `opencode run`.
+- **Linux-only static musl CI & Release workflows**: Removed macOS builds, removed `-C target-cpu=x86-64-v3` for portable releases, added `Swatinem/rust-cache@v2`, `--locked`, concurrency cancellation, and automatic pruning to keep only the last 2 CI runs.
+
+### Fixed
+- **Crash and deadlock fixes**: Fixed narrow-terminal layout panic (`width <= 32`), `Ctrl+W` UTF-8 panic, `Home` + `Tab` completion panic, `/schedule` UTF-8/overflow panic, ACP `PermissionPrompt` mouse-dismiss deadlock, and `EventStream` stdin-stealing while running external tools (`fzf`, `yazi`, `delta`, `$EDITOR`).
+- **Backend protocol & session lifecycle**: Fixed ACP `session/cancel` (notification without `id`), `session/load` with `session/new` fallback, `StreamCliClient` `--` end-of-options guard, `--trust` for Cursor, Codex resume flag ordering, `BackendSessionId` deduplication, background session reply/exit handling, and worktree/branch cleanup.
+- **Terminal, Git, Preview & UI polish**: Kept embedded PTY child for proper kill/wait cleanup, added bracketed paste and full key encoding, reserved `Ctrl+C` for the embedded terminal (`Ctrl+Q` quits), switched Git status to `-z` with unborn-HEAD support, bounded binary sniffing in file previews, atomic `config.json` saves, and Unicode display-width hitboxes/wrapping.
+
 ## [0.1.14] - 2026-11-30
 
 ### Fixed

@@ -24,7 +24,7 @@ pub fn has_cmd(name: &str) -> bool {
     let Ok(path_var) = std::env::var("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|d| d.join(name).is_file())
+    std::env::split_paths(&path_var).any(|d| crate::pi::rpc::is_executable_file(&d.join(name)))
 }
 
 pub fn detect_tools() -> AvailableTools {
@@ -160,7 +160,13 @@ pub fn open_yazi(cwd: &Path, tools: &AvailableTools) -> Result<Option<String>> {
             return None;
         }
         let p = Path::new(first);
-        Some(p.strip_prefix(cwd).unwrap_or(p).display().to_string())
+        let canon_p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let rel = canon_p
+            .strip_prefix(&canon_cwd)
+            .or_else(|_| p.strip_prefix(cwd))
+            .unwrap_or(p);
+        Some(rel.display().to_string())
     });
     let _ = std::fs::remove_file(&chooser);
     Ok(chosen)
@@ -168,6 +174,7 @@ pub fn open_yazi(cwd: &Path, tools: &AvailableTools) -> Result<Option<String>> {
 
 /// Open git diff in `delta` (from shell-tools) with side-by-side paging, falling back to `less -R`.
 pub fn open_delta_diff(cwd: &Path, file: Option<&str>, tools: &AvailableTools) -> Result<()> {
+    let root = crate::git::git_repo_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let target = file
         .map(|f| format!(" -- '{}'", f.replace('\'', "'\\''")))
         .unwrap_or_default();
@@ -176,11 +183,13 @@ pub fn open_delta_diff(cwd: &Path, file: Option<&str>, tools: &AvailableTools) -
     } else {
         "less -R"
     };
-    let script = format!("git diff HEAD{target} | {pager}");
+    let script = format!(
+        "if git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then git diff HEAD{target}; else git diff --cached{target}; fi | {pager}"
+    );
     let _ = Command::new("bash")
         .arg("-c")
         .arg(&script)
-        .current_dir(cwd)
+        .current_dir(&root)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -189,12 +198,21 @@ pub fn open_delta_diff(cwd: &Path, file: Option<&str>, tools: &AvailableTools) -
 }
 
 /// Open a file in the user's editor (`$VISUAL`/`$EDITOR`/`nvim`/`micro`/`fresh`).
+/// Supports editor strings containing flags (e.g. `code --wait`, `emacs -nw`).
 pub fn open_in_editor(cwd: &Path, file: &str, tools: &AvailableTools) -> Result<()> {
     let editor = tools
         .editor
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("No editor found ($EDITOR, nvim, micro, fresh)"))?;
-    let _ = Command::new(editor)
+    let mut parts = editor.split_whitespace();
+    let prog = parts
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Editor command is empty"))?;
+    let mut cmd = Command::new(prog);
+    for arg in parts {
+        cmd.arg(arg);
+    }
+    let _ = cmd
         .arg(file)
         .current_dir(cwd)
         .stdin(Stdio::inherit())
@@ -204,10 +222,27 @@ pub fn open_in_editor(cwd: &Path, file: &str, tools: &AvailableTools) -> Result<
     Ok(())
 }
 
+fn in_tmux_session() -> bool {
+    std::env::var("TMUX")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// Copy text to the user's local desktop clipboard over SSH/tmux using OSC 52.
+/// Caps payload at 74,994 bytes so base64 stays within tmux/xterm OSC 52 limits (~100 KB).
 pub fn copy_to_clipboard_osc52(text: &str) -> Result<()> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    let seq = if std::env::var("TMUX").is_ok() {
+    const MAX_OSC52_BYTES: usize = 74_994;
+    let slice = if text.len() > MAX_OSC52_BYTES {
+        let mut end = MAX_OSC52_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(slice.as_bytes());
+    let seq = if in_tmux_session() {
         format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
     } else {
         format!("\x1b]52;c;{b64}\x07")
@@ -218,12 +253,13 @@ pub fn copy_to_clipboard_osc52(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Format an OSC 9 terminal desktop notification sequence (sanitized against control chars).
+/// Format an OSC 9 terminal desktop notification sequence (sanitized against control chars & `;`).
 /// Works over SSH in iTerm2, WezTerm, Ghostty, Windows Terminal, and tmux (with passthrough).
 pub fn format_osc9_sequence(message: &str, in_tmux: bool) -> String {
     let clean: String = message
         .chars()
         .filter(|c| !c.is_control())
+        .map(|c| if c == ';' { ':' } else { c })
         .take(180)
         .collect();
     if in_tmux {
@@ -235,7 +271,7 @@ pub fn format_osc9_sequence(message: &str, in_tmux: bool) -> String {
 
 /// Emit a non-blocking OSC 9 desktop notification to the user's terminal.
 pub fn send_terminal_notification(message: &str) -> Result<()> {
-    let seq = format_osc9_sequence(message, std::env::var("TMUX").is_ok());
+    let seq = format_osc9_sequence(message, in_tmux_session());
     let mut stdout = std::io::stdout();
     stdout.write_all(seq.as_bytes())?;
     stdout.flush()?;
@@ -480,7 +516,7 @@ mod tests {
     #[test]
     fn formats_osc9_safely_for_plain_and_tmux_terminals() {
         let plain = format_osc9_sequence("agent-tui: Done\x1b]0;bad\x07\n", false);
-        assert_eq!(plain, "\x1b]9;agent-tui: Done]0;bad\x07");
+        assert_eq!(plain, "\x1b]9;agent-tui: Done]0:bad\x07");
 
         let tmux = format_osc9_sequence("Finished build", true);
         assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]9;Finished build\x07\x1b\\");

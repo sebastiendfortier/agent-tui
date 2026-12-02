@@ -12,10 +12,20 @@ pub struct EmbeddedTerminal {
     pub cwd: PathBuf,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
     rows: u16,
     cols: u16,
     pub alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for EmbeddedTerminal {
+    fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl EmbeddedTerminal {
@@ -30,13 +40,16 @@ impl EmbeddedTerminal {
             pixel_height: 0,
         })?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/bash".to_string());
         let mut cmd = CommandBuilder::new(&shell);
         cmd.arg("-l");
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
 
-        let _child = pair.slave.spawn_command(cmd)?;
+        let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader()?;
@@ -68,6 +81,7 @@ impl EmbeddedTerminal {
             cwd: cwd.to_path_buf(),
             master: pair.master,
             writer,
+            child,
             parser,
             rows,
             cols,
@@ -103,13 +117,45 @@ impl EmbeddedTerminal {
         let _ = self.writer.flush();
     }
 
+    pub fn write_paste(&mut self, text: &str) {
+        let bracketed = self
+            .parser
+            .lock()
+            .map(|p| p.screen().bracketed_paste())
+            .unwrap_or(false);
+        if bracketed {
+            self.write_bytes(b"\x1b[200~");
+            self.write_bytes(text.as_bytes());
+            self.write_bytes(b"\x1b[201~");
+        } else {
+            self.write_bytes(text.as_bytes());
+        }
+    }
+
     pub fn send_key(&mut self, key: KeyEvent) {
+        let app_cursor = self
+            .parser
+            .lock()
+            .map(|p| p.screen().application_cursor())
+            .unwrap_or(false);
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if let KeyCode::Char(c) = key.code {
-                let lower = c.to_ascii_lowercase();
-                if lower.is_ascii_lowercase() {
-                    let ctrl_byte = (lower as u8) - b'a' + 1;
-                    self.write_bytes(&[ctrl_byte]);
+                let ctrl_byte = match c.to_ascii_lowercase() {
+                    'a'..='z' => Some((c.to_ascii_lowercase() as u8) - b'a' + 1),
+                    '@' | ' ' => Some(0x00),
+                    '[' => Some(0x1b),
+                    '\\' => Some(0x1c),
+                    ']' => Some(0x1d),
+                    '^' => Some(0x1e),
+                    '_' => Some(0x1f),
+                    _ => None,
+                };
+                if let Some(b) = ctrl_byte {
+                    if key.modifiers.contains(KeyModifiers::ALT) {
+                        self.write_bytes(&[0x1b, b]);
+                    } else {
+                        self.write_bytes(&[b]);
+                    }
                     return;
                 }
             }
@@ -118,19 +164,44 @@ impl EmbeddedTerminal {
             KeyCode::Enter => self.write_bytes(b"\r"),
             KeyCode::Backspace => self.write_bytes(b"\x7f"),
             KeyCode::Tab => self.write_bytes(b"\t"),
+            KeyCode::BackTab => self.write_bytes(b"\x1b[Z"),
             KeyCode::Esc => self.write_bytes(b"\x1b"),
-            KeyCode::Up => self.write_bytes(b"\x1b[A"),
-            KeyCode::Down => self.write_bytes(b"\x1b[B"),
-            KeyCode::Right => self.write_bytes(b"\x1b[C"),
-            KeyCode::Left => self.write_bytes(b"\x1b[D"),
-            KeyCode::Home => self.write_bytes(b"\x1b[H"),
-            KeyCode::End => self.write_bytes(b"\x1b[F"),
+            KeyCode::Up => self.write_bytes(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }),
+            KeyCode::Down => self.write_bytes(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }),
+            KeyCode::Right => self.write_bytes(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }),
+            KeyCode::Left => self.write_bytes(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }),
+            KeyCode::Home => self.write_bytes(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }),
+            KeyCode::End => self.write_bytes(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }),
+            KeyCode::Insert => self.write_bytes(b"\x1b[2~"),
             KeyCode::PageUp => self.write_bytes(b"\x1b[5~"),
             KeyCode::PageDown => self.write_bytes(b"\x1b[6~"),
             KeyCode::Delete => self.write_bytes(b"\x1b[3~"),
+            KeyCode::F(n) => {
+                let seq: Option<&[u8]> = match n {
+                    1 => Some(b"\x1bOP"),
+                    2 => Some(b"\x1bOQ"),
+                    3 => Some(b"\x1bOR"),
+                    4 => Some(b"\x1bOS"),
+                    5 => Some(b"\x1b[15~"),
+                    6 => Some(b"\x1b[17~"),
+                    7 => Some(b"\x1b[18~"),
+                    8 => Some(b"\x1b[19~"),
+                    9 => Some(b"\x1b[20~"),
+                    10 => Some(b"\x1b[21~"),
+                    11 => Some(b"\x1b[23~"),
+                    12 => Some(b"\x1b[24~"),
+                    _ => None,
+                };
+                if let Some(bytes) = seq {
+                    self.write_bytes(bytes);
+                }
+            }
             KeyCode::Char(c) => {
                 let mut buf = [0u8; 4];
                 let s = c.encode_utf8(&mut buf);
+                if key.modifiers.contains(KeyModifiers::ALT) {
+                    self.write_bytes(b"\x1b");
+                }
                 self.write_bytes(s.as_bytes());
             }
             _ => {}
@@ -155,6 +226,9 @@ impl EmbeddedTerminal {
                 let Some(cell) = screen.cell(r, c) else {
                     continue;
                 };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
                 let mut style = Style::default()
                     .fg(vt_color(cell.fgcolor()))
                     .bg(vt_color(cell.bgcolor()));

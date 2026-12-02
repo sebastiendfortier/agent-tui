@@ -80,24 +80,37 @@ impl Default for SavedSession {
 /// Default directory for unified `agent-tui` sessions: `~/.config/agent-tui/sessions`.
 /// Honors `AGENT_TUI_SESSION_DIR` if set (useful for HPC custom paths & hermetic tests).
 pub fn unified_sessions_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("AGENT_TUI_SESSION_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
     #[cfg(test)]
     {
-        std::env::temp_dir().join(format!("agent-tui-test-sessions-{}", std::process::id()))
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static THREAD_SEQ: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static TEST_SESSIONS_DIR: PathBuf = {
+                let seq = THREAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                std::env::temp_dir().join(format!(
+                    "agent-tui-test-sessions-{}-{seq}",
+                    std::process::id()
+                ))
+            };
+        }
+        TEST_SESSIONS_DIR.with(|p| p.clone())
     }
     #[cfg(not(test))]
-    dirs::config_dir()
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".config")
-        })
-        .join("agent-tui")
-        .join("sessions")
+    {
+        if let Ok(dir) = std::env::var("AGENT_TUI_SESSION_DIR") {
+            if !dir.trim().is_empty() {
+                return crate::external::expand_tilde(&dir);
+            }
+        }
+        dirs::config_dir()
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".config")
+            })
+            .join("agent-tui")
+            .join("sessions")
+    }
 }
 
 /// Sanitize a session ID into a safe single-segment filename stem.
@@ -135,27 +148,46 @@ pub fn derive_session_title(items: &[SavedChatItem], backend: BackendKind) -> St
         .unwrap_or_else(|| format!("Session ({})", backend.badge()))
 }
 
+fn write_session_atomic(final_path: &Path, session: &SavedSession) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create sessions dir {}", parent.display()))?;
+    let stem = final_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{stem}.tmp.{}.{seq}", std::process::id()));
+
+    let json = serde_json::to_string_pretty(session).context("Serialize unified session")?;
+    if let Err(e) = fs::write(&tmp_path, json) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("Write temp session file {}", tmp_path.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "Rename temp session {} -> {}",
+                tmp_path.display(),
+                final_path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
 /// Atomically persist a unified session to `<root>/<id>.json`.
 pub fn save_session_to(root: &Path, session: &SavedSession) -> Result<PathBuf> {
     if session.id.trim().is_empty() {
         anyhow::bail!("Session id cannot be empty");
     }
-    fs::create_dir_all(root)
-        .with_context(|| format!("Failed to create sessions dir {}", root.display()))?;
     let stem = safe_session_filename(&session.id);
     let final_path = root.join(format!("{stem}.json"));
-    let tmp_path = root.join(format!(".{stem}.tmp.{}", std::process::id()));
-
-    let json = serde_json::to_string_pretty(session).context("Serialize unified session")?;
-    fs::write(&tmp_path, json)
-        .with_context(|| format!("Write temp session file {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "Rename temp session {} -> {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
+    write_session_atomic(&final_path, session)?;
     Ok(final_path)
 }
 
@@ -206,9 +238,7 @@ pub fn scan_unified_sessions() -> Vec<(PathBuf, SavedSession)> {
 pub fn archive_session_file(path: &Path) -> Result<()> {
     let mut sess = load_session_file(path)?;
     sess.archived = true;
-    if let Some(parent) = path.parent() {
-        save_session_to(parent, &sess)?;
-    }
+    write_session_atomic(path, &sess)?;
     Ok(())
 }
 
@@ -216,9 +246,7 @@ pub fn archive_session_file(path: &Path) -> Result<()> {
 pub fn rename_session_file(path: &Path, new_title: &str) -> Result<()> {
     let mut sess = load_session_file(path)?;
     sess.title = new_title.trim().to_string();
-    if let Some(parent) = path.parent() {
-        save_session_to(parent, &sess)?;
-    }
+    write_session_atomic(path, &sess)?;
     Ok(())
 }
 

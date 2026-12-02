@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, Mutex};
@@ -120,13 +121,15 @@ pub enum RpcEvent {
     },
     /// Native session/thread ID reported by non-Pi backends (`claude`, `codex`, `cursor`, `opencode`, `agy`).
     BackendSessionId(String),
-    /// Thinking effort reported by Antigravity (`session` config option `thought_level`).
+    /// Active model ID reported by an ACP backend (`agy`, `opencode`).
+    BackendModel(String),
+    /// Thinking effort reported by ACP (`thought_level` for Agy, `effort` for OpenCode).
     /// An empty `levels` list means the current model does not offer it.
     ThoughtLevels {
         levels: Vec<String>,
         current: String,
     },
-    /// Antigravity session mode id (`auto`, `plan`, `default`, `accept-edits`).
+    /// ACP session mode id (`auto`/`plan` for Agy, `build`/`plan` for OpenCode).
     BackendMode(String),
     /// Interactive permission request from a bidirectional backend (e.g., ACP `session/request_permission`).
     PermissionRequest {
@@ -143,22 +146,46 @@ pub enum RpcEvent {
 
 pub struct PiClient {
     stdin: Mutex<ChildStdin>,
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     next_id: AtomicU64,
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 pub fn find_pi_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
-        if p.exists() {
+        if is_executable_file(p) {
             return Ok(p.to_path_buf());
         }
-        anyhow::bail!("Specified --pi-bin does not exist: {}", p.display());
+        anyhow::bail!(
+            "Specified --pi-bin is not an executable file: {}",
+            p.display()
+        );
     }
 
     if let Ok(env_bin) = std::env::var("PI_BIN") {
-        let p = PathBuf::from(&env_bin);
-        if p.exists() {
-            return Ok(p);
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Ok(p);
+            }
         }
     }
 
@@ -166,7 +193,7 @@ pub fn find_pi_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("pi");
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -174,7 +201,7 @@ pub fn find_pi_binary(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Ok(extra) = std::env::var("AGENT_TUI_EXTRA_BIN_DIRS") {
         for dir in std::env::split_paths(&extra) {
             let candidate = dir.join("pi");
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -195,13 +222,13 @@ impl PiClient {
     ) -> Result<(Self, mpsc::UnboundedReceiver<RpcEvent>)> {
         let mut cmd = Command::new(&pi_bin);
         cmd.arg("--mode").arg("rpc");
-        if let Some(s) = session {
+        if let Some(s) = session.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--session").arg(s);
         }
-        if let Some(m) = model {
+        if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
             cmd.arg("--model").arg(m);
         }
-        if let Some(t) = thinking {
+        if let Some(t) = thinking.map(str::trim).filter(|t| !t.is_empty()) {
             cmd.arg("--thinking").arg(t);
         }
         cmd.current_dir(cwd)
@@ -217,11 +244,13 @@ impl PiClient {
         let stdin = child.stdin.take().context("Failed to capture pi stdin")?;
         let stdout = child.stdout.take().context("Failed to capture pi stdout")?;
         let stderr = child.stderr.take().context("Failed to capture pi stderr")?;
+        let child_arc = Arc::new(Mutex::new(child));
 
         let (tx, rx) = mpsc::unbounded_channel();
 
         // Stdout JSON-lines reader
         let tx_out = tx.clone();
+        let child_bg = Arc::clone(&child_arc);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -235,7 +264,14 @@ impl PiClient {
                     }
                 }
             }
-            let _ = tx_out.send(RpcEvent::ProcessExited(None));
+            let code = child_bg
+                .lock()
+                .await
+                .wait()
+                .await
+                .ok()
+                .and_then(|s| s.code());
+            let _ = tx_out.send(RpcEvent::ProcessExited(code));
         });
 
         // Stderr reader (filter out harmless HPC module function import noise)
@@ -256,7 +292,7 @@ impl PiClient {
         Ok((
             Self {
                 stdin: Mutex::new(stdin),
-                child: Mutex::new(child),
+                child: child_arc,
                 next_id: AtomicU64::new(1),
             },
             rx,
@@ -446,10 +482,19 @@ pub fn parse_rpc_event(val: &Value) -> Option<RpcEvent> {
             if role != "assistant" {
                 return None;
             }
-            let usage = msg.get("usage").map(|u| TokenUsage {
-                input: u.get("input").and_then(|v| v.as_u64()).unwrap_or(0),
-                output: u.get("output").and_then(|v| v.as_u64()).unwrap_or(0),
-                total: u.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            let usage = msg.get("usage").map(|u| {
+                let input = u.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
+                let output = u.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
+                let total = u
+                    .get("totalTokens")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&t| t > 0)
+                    .unwrap_or_else(|| input.saturating_add(output));
+                TokenUsage {
+                    input,
+                    output,
+                    total,
+                }
             });
             let error_message = msg
                 .get("errorMessage")

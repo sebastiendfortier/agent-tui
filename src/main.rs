@@ -78,6 +78,7 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
+        crossterm::cursor::Show,
         LeaveAlternateScreen,
         DisableMouseCapture,
         DisableBracketedPaste
@@ -105,12 +106,18 @@ async fn main() -> Result<()> {
         )?
     };
     let initial_model = cli.model.or_else(|| {
-        if !cfg.default_model.trim().is_empty() {
+        if initial_backend == BackendKind::Pi && !cfg.default_model.trim().is_empty() {
             Some(cfg.default_model.clone())
         } else {
             None
         }
     });
+    let initial_policy = initial_backend
+        .capabilities()
+        .clamp_permission(cfg.permission_policy);
+    let initial_mode = initial_backend
+        .capabilities()
+        .clamp_mode(app::AgentMode::Agent);
 
     let (event_tx, mut rpc_rx) = mpsc::unbounded_channel::<(String, RpcEvent)>();
     let initial_key = "s1".to_string();
@@ -122,7 +129,8 @@ async fn main() -> Result<()> {
         cli.session.as_deref(),
         initial_model.as_deref(),
         cli.thinking.as_deref(),
-        cfg.permission_policy,
+        initial_mode,
+        initial_policy,
         initial_key.clone(),
         event_tx.clone(),
     )
@@ -152,6 +160,8 @@ async fn main() -> Result<()> {
 
     let mut app = App::new(cwd, bin_path.display().to_string());
     app.backend = initial_backend;
+    app.permission_policy = initial_policy;
+    app.agent_mode = initial_mode;
     app.sync_active_backend_capabilities();
 
     // Background model discovery for all installed non-Pi backends so switching CLI in
@@ -168,7 +178,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let mut events = EventStream::new();
+    let mut events = Some(EventStream::new());
     let mut ticker = tokio::time::interval(Duration::from_millis(90));
 
     let run_res: Result<()> = loop {
@@ -227,31 +237,63 @@ async fn main() -> Result<()> {
                     }
                 }
                 PendingAction::NewSession => {
+                    // Snapshot & persist the previous conversation BEFORE clearing items!
                     app.save_active_session();
                     app.persist_active_session();
+                    let old_key = app.active_session_key.clone();
                     let new_key = app.alloc_session_key();
+                    let default_model = if app.backend == BackendKind::Pi
+                        && !app.config.default_model.trim().is_empty()
+                    {
+                        Some(app.config.default_model.as_str())
+                    } else {
+                        None
+                    };
+                    let caps = app.backend.capabilities();
+                    let clamped_policy = caps.clamp_permission(app.permission_policy);
+                    let clamped_mode = caps.clamp_mode(app.agent_mode);
                     match AgentHandle::spawn(
                         app.backend,
                         None,
                         &app.cwd,
                         None,
-                        if app.backend == BackendKind::Pi {
-                            Some(app.config.default_model.as_str())
-                        } else {
-                            None
-                        },
+                        default_model,
                         None,
-                        app.permission_policy,
+                        clamped_mode,
+                        clamped_policy,
                         new_key.clone(),
                         event_tx.clone(),
                     )
                     .await
                     {
                         Ok((handle, _)) => {
+                            // Shut down previous handle if it was empty / not kept in live_sessions
+                            if !app.live_sessions.iter().any(|s| s.key == old_key) {
+                                if let Some(old) = clients.remove(&old_key) {
+                                    old.shutdown().await;
+                                }
+                            }
                             clients.insert(new_key.clone(), handle);
+                            app.items.clear();
+                            app.chat_scroll = 0;
+                            app.chat_auto_scroll = true;
+                            app.chat_select = None;
+                            app.is_streaming = false;
+                            app.turn_may_edit = false;
+                            app.provisional_session_retired = false;
+                            app.agy_thought_levels = None;
+                            app.pi_commands.clear();
+                            app.pi_state = pi::rpc::PiState::default();
+                            app.total_tokens = pi::rpc::TokenUsage::default();
+                            app.active_session_path = None;
                             app.active_unified_id = app.alloc_unified_id(&new_key);
                             app.active_backend_session_id = None;
                             app.active_session_key = new_key;
+                            app.permission_policy = clamped_policy;
+                            app.agent_mode = clamped_mode;
+                            app.sync_active_backend_capabilities();
+                            app.focus = FocusPane::Composer;
+                            app.toast("Started new agent session");
                         }
                         Err(e) => app.toast(format!("New session failed: {e}")),
                     }
@@ -274,6 +316,7 @@ async fn main() -> Result<()> {
                     // Keep the previous session alive & running in background!
                     app.save_active_session();
                     app.persist_active_session();
+                    let old_key = app.active_session_key.clone();
                     let new_key = app.alloc_session_key();
 
                     // Worktree isolation is ALWAYS enabled in git repos regardless of backend.
@@ -294,9 +337,9 @@ async fn main() -> Result<()> {
                     let caps = target_backend.capabilities();
                     let clamped_policy = caps.clamp_permission(permission_policy);
                     let clamped_mode = caps.clamp_mode(mode);
-                    let thinking_arg = if !thinking.is_empty()
-                        && (caps.supports_thinking() || target_backend == BackendKind::Agy)
-                    {
+                    let thinking_levels =
+                        target_backend.thinking_levels_for(model_id.as_deref().unwrap_or(""));
+                    let thinking_arg = if !thinking.is_empty() && !thinking_levels.is_empty() {
                         Some(thinking.as_str())
                     } else {
                         None
@@ -309,6 +352,7 @@ async fn main() -> Result<()> {
                         None,
                         model_id.as_deref(),
                         thinking_arg,
+                        clamped_mode,
                         clamped_policy,
                         new_key.clone(),
                         event_tx.clone(),
@@ -316,10 +360,9 @@ async fn main() -> Result<()> {
                     .await
                     {
                         Ok((new_handle, new_bin)) => {
-                            new_handle.set_mode(clamped_mode).await;
-                            if target_backend == BackendKind::Agy {
-                                if let Some(level) = thinking_arg {
-                                    let _ = new_handle.set_thinking_level(level).await;
+                            if !app.live_sessions.iter().any(|s| s.key == old_key) {
+                                if let Some(old) = clients.remove(&old_key) {
+                                    old.shutdown().await;
                                 }
                             }
                             clients.insert(new_key.clone(), new_handle);
@@ -327,20 +370,34 @@ async fn main() -> Result<()> {
                             app.active_backend_session_id = None;
                             app.active_session_key = new_key;
                             app.backend = target_backend;
-                            if target_backend == BackendKind::Agy {
-                                app.agy_thought_levels = None;
-                            }
+                            app.agy_thought_levels = None;
+                            app.pi_commands.clear();
+                            app.pi_state = pi::rpc::PiState::default();
+                            app.total_tokens = pi::rpc::TokenUsage::default();
                             app.pi_bin_label = new_bin.display().to_string();
                             app.active_worktree_repo = worktree_repo;
                             app.cwd = spawn_dir.clone();
                             app.permission_policy = clamped_policy;
                             app.agent_mode = clamped_mode;
+                            if let Some(mid) = model_id.as_deref() {
+                                if let Some(m) = app
+                                    .models_for_backend(target_backend)
+                                    .iter()
+                                    .find(|m| m.id == mid)
+                                    .cloned()
+                                {
+                                    app.pi_state.model = Some(m);
+                                }
+                            }
                             app.pi_state.thinking_level = thinking_arg.unwrap_or("").to_string();
                             app.sync_active_backend_capabilities();
                             app.items.clear();
                             app.is_streaming = false;
+                            app.turn_may_edit = false;
+                            app.provisional_session_retired = false;
                             app.chat_scroll = 0;
                             app.chat_auto_scroll = true;
+                            app.chat_select = None;
                             app.active_session_path = None;
                             app.terminal = None;
                             app.pin_workspace(dir.clone());
@@ -361,6 +418,10 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(e) => {
+                            // Roll back freshly created worktree on spawn failure!
+                            if let Some(repo) = worktree_repo {
+                                let _ = git::remove_session_worktree(&repo, &spawn_dir, true);
+                            }
                             app.toast(format!("Failed to start {}: {e}", target_backend.label()))
                         }
                     }
@@ -408,8 +469,8 @@ async fn main() -> Result<()> {
                     model_id,
                 } => {
                     // The conversation being left was snapshotted in `activate_sidebar_row`
-                    // before its transcript was replaced. Saving again here would store the
-                    // newly opened conversation under the previous key and duplicate the row.
+                    // before its transcript was replaced.
+                    let old_key = app.active_session_key.clone();
                     let new_key = app.alloc_session_key();
                     let spawn_dir = worktree_path.filter(|p| p.is_dir()).unwrap_or(cwd);
                     let resume_arg = if is_unified {
@@ -417,6 +478,9 @@ async fn main() -> Result<()> {
                     } else {
                         Some(path.display().to_string())
                     };
+                    let caps = target_backend.capabilities();
+                    let clamped_policy = caps.clamp_permission(app.permission_policy);
+                    let clamped_mode = caps.clamp_mode(app.agent_mode);
                     match AgentHandle::spawn(
                         target_backend,
                         None,
@@ -424,20 +488,29 @@ async fn main() -> Result<()> {
                         resume_arg.as_deref(),
                         model_id.as_deref(),
                         None,
-                        app.permission_policy,
+                        clamped_mode,
+                        clamped_policy,
                         new_key.clone(),
                         event_tx.clone(),
                     )
                     .await
                     {
                         Ok((new_handle, new_bin)) => {
+                            if !app.live_sessions.iter().any(|s| s.key == old_key) {
+                                if let Some(old) = clients.remove(&old_key) {
+                                    old.shutdown().await;
+                                }
+                            }
                             clients.insert(new_key.clone(), new_handle);
                             app.active_session_key = new_key;
                             app.backend = target_backend;
-                            if target_backend == BackendKind::Agy {
-                                app.agy_thought_levels = None;
-                            }
+                            app.is_streaming = false;
+                            app.agy_thought_levels = None;
+                            app.pi_commands.clear();
+                            app.permission_policy = clamped_policy;
+                            app.agent_mode = clamped_mode;
                             app.pi_bin_label = new_bin.display().to_string();
+                            app.sync_active_backend_capabilities();
                         }
                         Err(e) => {
                             app.toast(format!("Resume {} failed: {e}", target_backend.label()));
@@ -446,22 +519,31 @@ async fn main() -> Result<()> {
                 }
                 PendingAction::SwitchActiveBackend(kind) => {
                     let caps = kind.capabilities();
-                    let model = app
-                        .models_for_backend(kind)
-                        .first()
+                    let first_model = app.models_for_backend(kind).first().cloned();
+                    let model = first_model
+                        .as_ref()
                         .map(|m| m.id.clone())
                         .filter(|id| !id.is_empty());
-                    let thinking = if caps.supports_thinking() {
-                        let level = app.pi_state.thinking_level.clone();
-                        if level.is_empty() {
-                            None
-                        } else {
-                            Some(level)
-                        }
-                    } else {
+                    let valid_levels = kind.thinking_levels_for(model.as_deref().unwrap_or(""));
+                    let thinking = if valid_levels.is_empty() {
                         None
+                    } else {
+                        let cur = app.pi_state.thinking_level.as_str();
+                        valid_levels
+                            .iter()
+                            .copied()
+                            .find(|l| l.eq_ignore_ascii_case(cur))
+                            .or_else(|| {
+                                valid_levels
+                                    .iter()
+                                    .copied()
+                                    .find(|&l| l == "medium" || l == "default" || l == "low")
+                            })
+                            .or_else(|| valid_levels.first().copied())
+                            .map(str::to_string)
                     };
                     let policy = caps.clamp_permission(app.permission_policy);
+                    let mode = caps.clamp_mode(app.agent_mode);
                     let old_key = app.active_session_key.clone();
                     let new_key = app.alloc_session_key();
                     match AgentHandle::spawn(
@@ -471,6 +553,7 @@ async fn main() -> Result<()> {
                         None,
                         model.as_deref(),
                         thinking.as_deref(),
+                        mode,
                         policy,
                         new_key.clone(),
                         event_tx.clone(),
@@ -478,36 +561,44 @@ async fn main() -> Result<()> {
                     .await
                     {
                         Ok((handle, bin)) => {
-                            if kind == BackendKind::Agy {
-                                if let Some(level) = thinking.as_deref() {
-                                    let _ = handle.set_thinking_level(level).await;
-                                }
+                            // Explicitly shut down the previous CLI so streaming StreamCli
+                            // child processes stop immediately and do not keep running.
+                            if let Some(old) = clients.remove(&old_key) {
+                                old.shutdown().await;
                             }
-                            // Drop the previous CLI under its own key. Its exit event must
-                            // not be reported as the new agent dying.
-                            clients.remove(&old_key);
                             if let Some(ls) =
                                 app.live_sessions.iter_mut().find(|s| s.key == old_key)
                             {
                                 ls.key = new_key.clone();
                                 ls.backend = kind;
+                                ls.is_streaming = false;
                             }
                             clients.insert(new_key.clone(), handle);
                             app.active_session_key = new_key;
                             app.backend = kind;
-                            if kind == BackendKind::Agy {
-                                app.agy_thought_levels = None;
-                            }
+                            app.is_streaming = false;
+                            app.agy_thought_levels = None;
+                            app.pi_commands.clear();
+                            app.active_session_path = None;
+                            app.provisional_session_retired = false;
                             app.pi_bin_label = bin.display().to_string();
                             app.active_backend_session_id = None;
                             app.permission_policy = policy;
+                            app.agent_mode = mode;
+                            // Set new model BEFORE sync_active_backend_capabilities so thinking
+                            // levels evaluate against the new backend's model, not the old one!
+                            app.pi_state.model = first_model;
+                            app.pi_state.session_id.clear();
+                            app.pi_state.session_file = None;
                             app.sync_active_backend_capabilities();
-                            if let Some(m) = app.models_for_backend(kind).first().cloned() {
-                                app.pi_state.model = Some(m);
-                            }
                             app.toast(format!("Agent: {}", kind.label()));
                         }
                         Err(e) => app.toast(format!("Could not switch to {}: {e}", kind.label())),
+                    }
+                }
+                PendingAction::ShutdownSession(key) => {
+                    if let Some(old) = clients.remove(&key) {
+                        old.shutdown().await;
                     }
                 }
                 PendingAction::Compact => {
@@ -526,7 +617,9 @@ async fn main() -> Result<()> {
                     }
                 }
                 PendingAction::RunExternal(tool) => {
-                    // Cleanly suspend TUI so fzf / yazi / delta / nvim take full control
+                    // Drop crossterm EventStream BEFORE suspending the TUI so its background
+                    // stdin reader thread cannot steal keystrokes from fzf/yazi/delta/$EDITOR!
+                    drop(events.take());
                     restore_terminal();
                     match tool {
                         ExternalTool::FzfMention => {
@@ -630,6 +723,7 @@ async fn main() -> Result<()> {
                         let _ = execute!(io::stdout(), EnableMouseCapture);
                     }
                     let _ = terminal.clear();
+                    events = Some(EventStream::new());
                 }
             }
         }
@@ -638,6 +732,7 @@ async fn main() -> Result<()> {
             break Ok(());
         }
 
+        let ev_stream = events.get_or_insert_with(EventStream::new);
         tokio::select! {
             _ = ticker.tick() => {
                 app.tick = app.tick.wrapping_add(1);
@@ -649,7 +744,14 @@ async fn main() -> Result<()> {
             Some((kind, models)) = models_rx.recv() => {
                 app.set_backend_models(kind, models);
             }
-            Some(Ok(term_ev)) = events.next() => {
+            maybe_ev = ev_stream.next() => {
+                let Some(ev_res) = maybe_ev else {
+                    // Stdin EOF / PTY hangup -> exit cleanly instead of spinning forever
+                    break Ok(());
+                };
+                let Ok(term_ev) = ev_res else {
+                    break Ok(());
+                };
                 match term_ev {
                     Event::Key(key) => handle_key(&mut app, key),
                     Event::Mouse(mouse) => {
@@ -658,11 +760,15 @@ async fn main() -> Result<()> {
                     }
                     Event::Paste(text) => {
                         if app.modal == ActiveModal::None {
-                            app.focus = FocusPane::Composer;
-                            for ch in text.chars() {
-                                if ch != '\r' {
-                                    app.insert_char(ch);
+                            if app.focus == FocusPane::Inspector
+                                && app.inspector_tab == InspectorTab::Terminal
+                            {
+                                if let Some(ref mut term) = app.terminal {
+                                    term.write_paste(&text);
                                 }
+                            } else {
+                                app.focus = FocusPane::Composer;
+                                app.insert_str(&text);
                             }
                         }
                     }
@@ -682,11 +788,55 @@ async fn main() -> Result<()> {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
-    // Global quit
-    if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('c'))
-    {
-        if key.code == KeyCode::Char('c') && app.is_streaming {
+    // Global quit (always available even inside embedded terminal)
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+        app.should_quit = true;
+        return;
+    }
+
+    // Active modal intercepts all keys
+    if app.modal != ActiveModal::None {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            app.should_quit = true;
+            return;
+        }
+        handle_modal_key(app, key);
+        return;
+    }
+
+    // Interactive embedded login terminal captures all normal keys (including Ctrl+C/R/K/E/P/B/F)
+    // when focused, reserving only Ctrl+Q (above), Esc, and Alt+1/2/3 as escape hatches!
+    if app.focus == FocusPane::Inspector && app.inspector_tab == InspectorTab::Terminal {
+        if key.code == KeyCode::Esc {
+            app.focus = FocusPane::Composer;
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('1') => {
+                    app.show_sidebar = true;
+                    app.focus = FocusPane::Sidebar;
+                    return;
+                }
+                KeyCode::Char('2') => {
+                    app.focus = FocusPane::Chat;
+                    return;
+                }
+                KeyCode::Char('3') => {
+                    app.focus = FocusPane::Composer;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref mut term) = app.terminal {
+            term.send_key(key);
+        }
+        return;
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if app.is_streaming {
             app.pending_actions.push(PendingAction::Abort);
             app.toast("Stopping agent…");
             return;
@@ -697,15 +847,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
 
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-        && app.modal == ActiveModal::None
     {
         app.paste_clipboard();
-        return;
-    }
-
-    // Active modal intercepts all keys
-    if app.modal != ActiveModal::None {
-        handle_modal_key(app, key);
         return;
     }
 
@@ -896,21 +1039,12 @@ fn handle_composer_key(app: &mut App, key: KeyEvent) {
                 return;
             }
             KeyCode::Enter
-                if !key.modifiers.contains(KeyModifiers::ALT)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)
                     && !key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
-                if app.completion_trigger.map(|(_, c)| c) == Some('@') {
-                    app.accept_completion();
-                    return;
-                }
-                // For slash commands, accept and immediately execute if no trailing space
-                if app.accept_completion() && !app.input.ends_with("  ") {
-                    let trimmed = app.input.trim();
-                    if !trimmed.starts_with("/rename") {
-                        app.submit_composer();
-                    }
-                    return;
-                }
+                app.accept_completion();
+                return;
             }
             _ => {}
         }
@@ -937,8 +1071,14 @@ fn handle_composer_key(app: &mut App, key: KeyEvent) {
         KeyCode::Right => app.move_cursor_right(),
         KeyCode::Up if !app.input.contains('\n') => app.history_up(),
         KeyCode::Down if !app.input.contains('\n') => app.history_down(),
-        KeyCode::Home => app.cursor = 0,
-        KeyCode::End => app.cursor = app.input.len(),
+        KeyCode::Home => {
+            app.cursor = 0;
+            app.update_completions();
+        }
+        KeyCode::End => {
+            app.cursor = app.input.len();
+            app.update_completions();
+        }
         KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.delete_prev_word();
         }
@@ -993,12 +1133,17 @@ fn handle_sidebar_key(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            let mut prev = app.sidebar_selected.saturating_sub(1);
-            while prev > 0 && !rows[prev].is_selectable() {
-                prev = prev.saturating_sub(1);
-            }
-            if rows.get(prev).map(|r| r.is_selectable()).unwrap_or(false) {
-                app.sidebar_selected = prev;
+            if !rows.is_empty() {
+                let mut prev = app
+                    .sidebar_selected
+                    .saturating_sub(1)
+                    .min(rows.len().saturating_sub(1));
+                while prev > 0 && !rows[prev].is_selectable() {
+                    prev = prev.saturating_sub(1);
+                }
+                if rows.get(prev).map(|r| r.is_selectable()).unwrap_or(false) {
+                    app.sidebar_selected = prev;
+                }
             }
         }
         KeyCode::Enter | KeyCode::Char(' ') => {
@@ -1364,7 +1509,13 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    let model_ids = model_id_snapshot(app);
+    let active_backend = app.backend;
+    let active_has_thinking = !app.active_thinking_levels().is_empty();
+    let model_ids = if matches!(app.modal, ActiveModal::NewAgent(_)) {
+        model_id_snapshot(app)
+    } else {
+        Vec::new()
+    };
     match &mut app.modal {
         ActiveModal::NewAgent(form) => match key.code {
             KeyCode::Down => form.field = (form.field + 1) % app::NewAgentForm::FIELD_COUNT,
@@ -1640,11 +1791,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
         }
         ActiveModal::CommandPalette { query, selected } => {
             let q = query.to_lowercase();
-            let entries: Vec<_> = App::palette_entries_for_backend(app.backend)
-                .into_iter()
-                .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
-                .collect();
+            let entries: Vec<_> =
+                App::palette_entries_with_thinking(active_backend, active_has_thinking)
+                    .into_iter()
+                    .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+                    .collect();
             let len = entries.len();
+            if len > 0 && *selected >= len {
+                *selected = len - 1;
+            }
             match key.code {
                 KeyCode::Down => {
                     if len > 0 {
@@ -1977,7 +2132,11 @@ fn contains(r: Rect, x: u16, y: u16) -> bool {
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
     let (x, y) = (mouse.column, mouse.row);
-    let model_ids = model_id_snapshot(app);
+    let model_ids = if matches!(app.modal, ActiveModal::NewAgent(_)) {
+        model_id_snapshot(app)
+    } else {
+        Vec::new()
+    };
 
     match mouse.kind {
         MouseEventKind::Moved => {
@@ -1996,18 +2155,42 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
         }
         MouseEventKind::Down(MouseButton::Left) => {
             if app.modal != ActiveModal::None {
-                if matches!(app.modal, ActiveModal::ModelPicker { .. }) {
+                if matches!(app.modal, ActiveModal::PermissionPrompt { .. }) {
+                    // Never silently dismiss a pending ACP permission prompt on click (would deadlock ACP!)
+                    return;
+                }
+                if let ActiveModal::CommandPalette { ref query, .. } = app.modal {
+                    if contains(app.hits.modal_rect, x, y) {
+                        if let Some(&(_, idx)) =
+                            app.hits.palette_rows.iter().find(|(ry, _)| *ry == y)
+                        {
+                            let q = query.to_lowercase();
+                            let entries: Vec<_> = app
+                                .palette_entries()
+                                .into_iter()
+                                .filter(|(_, label, _)| {
+                                    q.is_empty() || label.to_lowercase().contains(&q)
+                                })
+                                .collect();
+                            if let Some((id, _, _)) = entries.get(idx) {
+                                let id = *id;
+                                app.execute_palette_action(id);
+                            }
+                        }
+                        return;
+                    }
+                }
+                if matches!(app.modal, ActiveModal::ModelPicker { .. })
+                    && contains(app.hits.modal_rect, x, y)
+                {
                     if let Some(&(_, idx)) = app.hits.model_rows.iter().find(|(ry, _)| *ry == y) {
                         let models = app.models_for_backend(app.backend).to_vec();
                         if let Some(m) = models.get(idx).cloned() {
                             app.apply_model_choice(m);
                         }
                         app.modal = ActiveModal::None;
-                        return;
                     }
-                    if contains(app.hits.modal_rect, x, y) {
-                        return;
-                    }
+                    return;
                 }
                 if let ActiveModal::FolderBrowser(ref mut browser) = app.modal {
                     if contains(app.hits.folder_browser_cancel_btn, x, y) {
@@ -2210,6 +2393,15 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                     return;
                 }
                 app.modal = ActiveModal::None;
+                return;
+            }
+
+            // Completion popup click (slash commands / @file mentions)
+            if !app.completion_items.is_empty() && contains(app.hits.completion_rect, x, y) {
+                if let Some(&(_, idx)) = app.hits.completion_rows.iter().find(|(ry, _)| *ry == y) {
+                    app.completion_selected = idx;
+                    app.accept_completion();
+                }
                 return;
             }
 
@@ -2444,10 +2636,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
         }
         MouseEventKind::Drag(MouseButton::Left) => match app.dragging {
             DragTarget::LeftDivider => {
-                app.sidebar_width = x.clamp(18, (term_w * 55) / 100);
+                let max_left = ((u32::from(term_w) * 55) / 100) as u16;
+                app.sidebar_width = x.clamp(18, max_left.max(18));
             }
             DragTarget::RightDivider => {
-                app.inspector_width = term_w.saturating_sub(x).clamp(24, (term_w * 75) / 100);
+                let max_right = ((u32::from(term_w) * 75) / 100) as u16;
+                app.inspector_width = term_w.saturating_sub(x).clamp(24, max_right.max(24));
             }
             DragTarget::CenterDivider => {
                 // Distance from bottom bar (term_h - 1) up to mouse y
@@ -2497,6 +2691,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
+            if app.modal != ActiveModal::None {
+                return;
+            }
             let grow = matches!(mouse.kind, MouseEventKind::ScrollUp);
             let step: i16 = if grow { 4 } else { -4 };
             let vstep: i16 = if grow { 2 } else { -2 };
@@ -2524,6 +2721,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
             }
         }
         MouseEventKind::ScrollUp => {
+            if let ActiveModal::CommandPalette { selected, .. } = &mut app.modal {
+                *selected = selected.saturating_sub(1);
+                return;
+            }
             if matches!(app.modal, ActiveModal::ModelPicker { .. }) {
                 let len = app.models_for_backend(app.backend).len();
                 if let ActiveModal::ModelPicker { selected } = &mut app.modal {
@@ -2537,6 +2738,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 browser.selected = browser.selected.saturating_sub(2);
                 return;
             }
+            if app.modal != ActiveModal::None {
+                return;
+            }
             if contains(app.hits.sidebar_rect, x, y) {
                 app.sidebar_scroll = app.sidebar_scroll.saturating_sub(2);
             } else if contains(app.hits.inspector_rect, x, y) {
@@ -2547,6 +2751,23 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
             }
         }
         MouseEventKind::ScrollDown => {
+            if matches!(app.modal, ActiveModal::CommandPalette { .. }) {
+                let q = match &app.modal {
+                    ActiveModal::CommandPalette { query, .. } => query.to_lowercase(),
+                    _ => String::new(),
+                };
+                let len = app
+                    .palette_entries()
+                    .into_iter()
+                    .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+                    .count();
+                if let ActiveModal::CommandPalette { selected, .. } = &mut app.modal {
+                    if len > 0 {
+                        *selected = (*selected + 1).min(len - 1);
+                    }
+                }
+                return;
+            }
             if matches!(app.modal, ActiveModal::ModelPicker { .. }) {
                 let len = app.models_for_backend(app.backend).len();
                 if let ActiveModal::ModelPicker { selected } = &mut app.modal {
@@ -2561,6 +2782,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 if len > 0 {
                     browser.selected = (browser.selected + 2).min(len - 1);
                 }
+                return;
+            }
+            if app.modal != ActiveModal::None {
                 return;
             }
             if contains(app.hits.sidebar_rect, x, y) {

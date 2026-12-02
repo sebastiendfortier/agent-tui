@@ -510,6 +510,9 @@ pub struct HitRegions {
     pub new_agent_start_btn: Rect,
     pub new_agent_field_rows: Vec<(u16, usize)>,
     pub model_rows: Vec<(u16, usize)>,
+    pub palette_rows: Vec<(u16, usize)>,
+    pub completion_rect: Rect,
+    pub completion_rows: Vec<(u16, usize)>,
     pub folder_browser_rows: Vec<(u16, usize)>,
     pub folder_browser_jumps: Vec<(Rect, PathBuf)>,
     pub folder_browser_up_btn: Rect,
@@ -563,6 +566,8 @@ pub enum PendingAction {
     },
     /// Replace the CLI backing the conversation that is already on screen.
     SwitchActiveBackend(BackendKind),
+    /// Shut down and remove a closed/archived background session handle.
+    ShutdownSession(String),
     Compact,
     RenameSession(String),
     RefreshState,
@@ -620,7 +625,7 @@ pub struct App {
     pub is_streaming: bool,
     /// This turn ran a tool that can change files. A read-only question must not refresh diffs.
     pub turn_may_edit: bool,
-    provisional_session_retired: bool,
+    pub provisional_session_retired: bool,
     /// Thinking levels the live Antigravity session currently offers. `None` until it reports.
     pub agy_thought_levels: Option<Vec<String>>,
     pub is_compacting: bool,
@@ -849,6 +854,7 @@ impl App {
         anchor: (u16, u16),
         end: (u16, u16),
     ) -> String {
+        use unicode_width::UnicodeWidthChar;
         let (ax, ay) = anchor;
         let (bx, by) = end;
         if ax == bx && ay == by {
@@ -862,21 +868,30 @@ impl App {
             if y < y0 || y > y1 {
                 continue;
             }
-            let chars: Vec<char> = text.chars().collect();
-            let start = if y == y0 {
-                usize::from(x_start.saturating_sub(line_x)).min(chars.len())
+            let start_col = if y == y0 {
+                x_start.saturating_sub(line_x)
             } else {
                 0
             };
-            let end = if y == y1 {
-                usize::from(x_end.saturating_sub(line_x))
-                    .saturating_add(1)
-                    .min(chars.len())
+            let end_col = if y == y1 {
+                if x_end < line_x {
+                    0
+                } else {
+                    x_end.saturating_sub(line_x).saturating_add(1)
+                }
             } else {
-                chars.len()
+                u16::MAX
             };
-            let end = end.max(start);
-            out.push(chars[start..end].iter().collect::<String>());
+            let mut col: u16 = 0;
+            let mut picked = String::new();
+            for ch in text.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0).max(1) as u16;
+                if col >= start_col && col < end_col {
+                    picked.push(ch);
+                }
+                col = col.saturating_add(w);
+            }
+            out.push(picked);
         }
         out.join("\n")
     }
@@ -912,11 +927,7 @@ impl App {
         }
         self.focus = FocusPane::Composer;
         let text = self.clipboard.clone();
-        for ch in text.chars() {
-            if ch != '\r' {
-                self.insert_char(ch);
-            }
-        }
+        self.insert_str(&text);
         self.toast("Pasted into composer");
     }
 
@@ -983,12 +994,12 @@ impl App {
         } else {
             self.pi_state.thinking_level.clear();
         }
-        if let Some(list) = self.models_by_backend.get(&self.backend) {
-            if !list.is_empty() {
-                self.models = list.clone();
-            }
-        }
-        if !caps.supports_pi_commands {
+        self.models = self
+            .models_by_backend
+            .get(&self.backend)
+            .cloned()
+            .unwrap_or_default();
+        if !caps.supports_backend_commands {
             self.pi_commands.clear();
         }
     }
@@ -1161,13 +1172,25 @@ impl App {
                 if fpath.is_file() {
                     let _ = session_store::archive_session_file(&fpath);
                 }
-                // If archiving the active session, clear the active chat view
+                // Shut down the background/live child process for this session.
+                self.pending_actions
+                    .push(PendingAction::ShutdownSession(removed.key.clone()));
+                // If archiving the active session, spawn a fresh clean session so next prompt
+                // never enters the archived conversation's backend context.
                 if removed.key == self.active_session_key {
                     self.items.clear();
                     self.is_streaming = false;
+                    self.turn_may_edit = false;
+                    self.provisional_session_retired = false;
+                    self.agy_thought_levels = None;
+                    self.pi_commands.clear();
+                    self.pi_state = PiState::default();
+                    self.total_tokens = TokenUsage::default();
                     self.active_session_path = None;
                     self.active_backend_session_id = None;
+                    self.chat_select = None;
                     self.active_unified_id = self.alloc_unified_id(&self.active_session_key);
+                    self.pending_actions.push(PendingAction::NewSession);
                 }
                 self.config.save();
                 self.refresh_sessions();
@@ -1195,10 +1218,22 @@ impl App {
                 if !self.config.archived_sessions.contains(&pstr) {
                     self.config.archived_sessions.push(pstr);
                 }
+                if let Some(live_idx) = self.live_index_for_session(&session) {
+                    let rem = self.live_sessions.remove(live_idx);
+                    self.pending_actions
+                        .push(PendingAction::ShutdownSession(rem.key));
+                }
                 if self.active_session_path.as_ref() == Some(&session.path) {
                     self.items.clear();
                     self.is_streaming = false;
+                    self.turn_may_edit = false;
+                    self.provisional_session_retired = false;
+                    self.pi_state = PiState::default();
+                    self.total_tokens = TokenUsage::default();
                     self.active_session_path = None;
+                    self.active_backend_session_id = None;
+                    self.chat_select = None;
+                    self.pending_actions.push(PendingAction::NewSession);
                 }
                 self.config.save();
                 self.refresh_sessions();
@@ -1234,9 +1269,12 @@ impl App {
                     if fpath.is_file() {
                         let _ = session_store::rename_session_file(&fpath, &title);
                     }
-                    if is_active && is_pi {
-                        self.pending_actions
-                            .push(PendingAction::RenameSession(title.clone()));
+                    if is_active {
+                        self.pi_state.session_name = Some(title.clone());
+                        if is_pi {
+                            self.pending_actions
+                                .push(PendingAction::RenameSession(title.clone()));
+                        }
                     }
                     self.config.save();
                     self.refresh_sessions();
@@ -1266,11 +1304,18 @@ impl App {
                 self.config
                     .custom_titles
                     .insert(session.path.display().to_string(), title.clone());
-                if self.active_session_path.as_ref() == Some(&session.path)
-                    && self.backend == BackendKind::Pi
-                {
-                    self.pending_actions
-                        .push(PendingAction::RenameSession(title.clone()));
+                if let Some(live_idx) = self.live_index_for_session(&session) {
+                    if let Some(ls) = self.live_sessions.get_mut(live_idx) {
+                        ls.title = title.clone();
+                        ls.custom_title = true;
+                    }
+                }
+                if self.active_session_path.as_ref() == Some(&session.path) {
+                    self.pi_state.session_name = Some(title.clone());
+                    if self.backend == BackendKind::Pi {
+                        self.pending_actions
+                            .push(PendingAction::RenameSession(title.clone()));
+                    }
                 }
                 self.config.save();
                 self.refresh_sessions();
@@ -1280,9 +1325,12 @@ impl App {
     }
 
     pub fn alloc_unified_id(&self, key: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static UID_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = UID_SEQ.fetch_add(1, Ordering::Relaxed);
         format!(
-            "ut-{}-{}-{}",
-            Utc::now().timestamp(),
+            "ut-{}-{}-{}-{seq}",
+            Utc::now().timestamp_millis(),
             std::process::id(),
             key
         )
@@ -1317,9 +1365,13 @@ impl App {
     ) -> Option<usize> {
         let path = session.path.display().to_string();
         self.live_sessions.iter().position(|ls| {
-            (!session.id.is_empty() && ls.unified_id == session.id)
+            (!session.id.is_empty()
+                && (ls.unified_id == session.id || ls.pi_state.session_id == session.id))
                 || ls.unified_id == path
                 || ls.backend_session_id.as_deref() == Some(path.as_str())
+                || ls.pi_state.session_file.as_deref() == Some(path.as_str())
+                || (session.backend_session_id.is_some()
+                    && ls.backend_session_id == session.backend_session_id)
         })
     }
 
@@ -1350,6 +1402,7 @@ impl App {
             s.key == self.active_session_key
                 || (!self.active_unified_id.is_empty() && s.unified_id == self.active_unified_id)
         }) {
+            existing.key = self.active_session_key.clone();
             if !existing.custom_title {
                 existing.title = title;
             }
@@ -1622,6 +1675,7 @@ impl App {
         self.active_session_key = cloned.key;
         self.active_unified_id = cloned.unified_id;
         self.active_backend_session_id = cloned.backend_session_id;
+        self.active_session_path = cloned.pi_state.session_file.as_ref().map(PathBuf::from);
         if let Some(wt) = cloned.worktree_path {
             self.active_worktree_repo = Some(cloned.cwd);
             self.cwd = wt;
@@ -1634,8 +1688,13 @@ impl App {
         self.is_streaming = cloned.is_streaming;
         self.pi_state = cloned.pi_state;
         self.total_tokens = cloned.total_tokens;
+        self.agy_thought_levels = None;
+        self.provisional_session_retired = false;
+        self.chat_select = None;
+        self.composer_select = None;
         self.chat_auto_scroll = true;
         self.terminal = None;
+        self.sync_active_backend_capabilities();
         self.refresh_git_and_files();
         self.focus = FocusPane::Composer;
         self.toast(format!(
@@ -1643,6 +1702,16 @@ impl App {
             cloned.title,
             cloned.backend.badge()
         ));
+    }
+
+    fn finalize_streaming_items(items: &mut [ChatItem]) {
+        for it in items.iter_mut() {
+            match it {
+                ChatItem::Assistant { streaming, .. } => *streaming = false,
+                ChatItem::ToolCall { running, .. } => *running = false,
+                _ => {}
+            }
+        }
     }
 
     /// Route an RPC event from ANY parallel session (active or background!).
@@ -1655,13 +1724,21 @@ impl App {
         if let Some(bg) = self.live_sessions.iter_mut().find(|s| s.key == session_key) {
             match ev {
                 RpcEvent::State(st) => bg.pi_state = st,
+                RpcEvent::BackendModel(model_id) => {
+                    bg.pi_state.model = Some(ModelInfo {
+                        id: model_id.clone(),
+                        name: model_id,
+                        provider: bg.backend.badge().to_string(),
+                        reasoning: true,
+                        context_window: 0,
+                        max_tokens: 0,
+                    });
+                }
                 RpcEvent::AgentStart => bg.is_streaming = true,
                 RpcEvent::AgentEnd => {
                     bg.is_streaming = false;
                     bg.unread_done = true;
-                    if let Some(ChatItem::Assistant { streaming, .. }) = bg.items.last_mut() {
-                        *streaming = false;
-                    }
+                    Self::finalize_streaming_items(&mut bg.items);
                     Self::persist_live_session(bg);
                     let title = bg.title.clone();
                     if self.config.notify_on_complete {
@@ -1672,6 +1749,7 @@ impl App {
                 }
                 RpcEvent::BackendSessionId(sid) => {
                     bg.backend_session_id = Some(sid);
+                    Self::persist_live_session(bg);
                 }
                 RpcEvent::AssistantMessageStart => {
                     bg.items.push(ChatItem::Assistant {
@@ -1684,11 +1762,25 @@ impl App {
                 RpcEvent::ThinkingDelta(d) => {
                     if let Some(ChatItem::Assistant { thinking, .. }) = bg.items.last_mut() {
                         thinking.push_str(&d);
+                    } else {
+                        bg.items.push(ChatItem::Assistant {
+                            thinking: d,
+                            thinking_expanded: false,
+                            text: String::new(),
+                            streaming: true,
+                        });
                     }
                 }
                 RpcEvent::TextDelta(d) => {
                     if let Some(ChatItem::Assistant { text, .. }) = bg.items.last_mut() {
                         text.push_str(&d);
+                    } else {
+                        bg.items.push(ChatItem::Assistant {
+                            thinking: String::new(),
+                            thinking_expanded: false,
+                            text: d,
+                            streaming: true,
+                        });
                     }
                 }
                 RpcEvent::ToolStart {
@@ -1696,6 +1788,9 @@ impl App {
                     tool_name,
                     args,
                 } => {
+                    if let Some(ChatItem::Assistant { streaming, .. }) = bg.items.last_mut() {
+                        *streaming = false;
+                    }
                     bg.items.push(ChatItem::ToolCall {
                         id: tool_call_id,
                         name: tool_name,
@@ -1707,12 +1802,25 @@ impl App {
                         expanded: false,
                     });
                 }
+                RpcEvent::ToolUpdate {
+                    tool_call_id,
+                    output,
+                    ..
+                } => {
+                    if let Some(ChatItem::ToolCall {
+                        output: out_ref, ..
+                    }) = bg.items.iter_mut().rev().find(
+                        |it| matches!(it, ChatItem::ToolCall { id, .. } if id == &tool_call_id),
+                    ) {
+                        *out_ref = output;
+                    }
+                }
                 RpcEvent::ToolEnd {
                     tool_call_id,
+                    tool_name,
                     output,
                     is_error,
                     duration_ms,
-                    ..
                 } => {
                     if let Some(ChatItem::ToolCall {
                         output: o,
@@ -1727,17 +1835,57 @@ impl App {
                         *e = is_error;
                         *running = false;
                         *d = duration_ms;
+                    } else {
+                        bg.items.push(ChatItem::ToolCall {
+                            id: tool_call_id,
+                            name: tool_name,
+                            args: Value::Null,
+                            output,
+                            is_error,
+                            running: false,
+                            duration_ms,
+                            expanded: false,
+                        });
                     }
                 }
-                RpcEvent::AssistantMessageEnd { usage, .. } => {
+                RpcEvent::AssistantMessageEnd {
+                    usage,
+                    error_message,
+                } => {
                     if let Some(ChatItem::Assistant { streaming, .. }) = bg.items.last_mut() {
                         *streaming = false;
                     }
-                    if let Some(u) = usage {
+                    if let Some(mut u) = usage {
+                        if u.total == 0 {
+                            u.total = u.input.saturating_add(u.output);
+                        }
                         if u.total > 0 {
                             bg.total_tokens = u;
                         }
                     }
+                    if let Some(err) = error_message {
+                        if !err.is_empty() {
+                            bg.items.push(ChatItem::System {
+                                text: err,
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+                RpcEvent::Stderr(msg) => {
+                    bg.items.push(ChatItem::System {
+                        text: format!("{}: {msg}", bg.backend.badge()),
+                        is_error: true,
+                    });
+                }
+                RpcEvent::ProcessExited(code) => {
+                    bg.is_streaming = false;
+                    Self::finalize_streaming_items(&mut bg.items);
+                    bg.items.push(ChatItem::System {
+                        text: format!("{} exited ({code:?})", bg.backend.label()),
+                        is_error: true,
+                    });
+                    Self::persist_live_session(bg);
                 }
                 _ => {}
             }
@@ -1881,17 +2029,20 @@ impl App {
         let before = &self.input[..self.cursor];
         let trimmed_end = before.trim_end_matches(char::is_whitespace).len();
         let new_pos = before[..trimmed_end]
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .char_indices()
+            .rfind(|&(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         self.input.drain(new_pos..self.cursor);
         self.cursor = new_pos;
+        self.composer_select = None;
         self.update_completions();
     }
 
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.composer_select = None;
         self.completion_items.clear();
         self.completion_trigger = None;
     }
@@ -1908,6 +2059,8 @@ impl App {
         self.history_idx = Some(next);
         self.input = self.prompt_history[next].clone();
         self.cursor = self.input.len();
+        self.composer_select = None;
+        self.update_completions();
     }
 
     pub fn history_down(&mut self) {
@@ -1923,6 +2076,8 @@ impl App {
             self.input = self.prompt_history[i + 1].clone();
             self.cursor = self.input.len();
         }
+        self.composer_select = None;
+        self.update_completions();
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
@@ -2069,7 +2224,11 @@ impl App {
     pub fn handle_rpc_event(&mut self, ev: RpcEvent) {
         match ev {
             RpcEvent::State(state) => {
-                self.is_streaming = state.is_streaming;
+                // Only update streaming true->false from explicit AgentEnd/ProcessExited so a
+                // stale get_state reply never flips a newly started turn back to idle.
+                if state.is_streaming {
+                    self.is_streaming = true;
+                }
                 self.is_compacting = state.is_compacting;
                 if let Some(ref sf) = state.session_file {
                     self.active_session_path = Some(PathBuf::from(sf));
@@ -2078,14 +2237,27 @@ impl App {
                 self.link_open_session_to_disk();
             }
             RpcEvent::Models(models) => {
-                self.models_by_backend
-                    .insert(BackendKind::Pi, models.clone());
-                if self.backend == BackendKind::Pi {
-                    self.models = models;
-                }
+                self.models_by_backend.insert(self.backend, models.clone());
+                self.models = models;
             }
             RpcEvent::Commands(cmds) => {
                 self.pi_commands = cmds;
+            }
+            RpcEvent::BackendModel(model_id) => {
+                let matched = self
+                    .models_for_backend(self.backend)
+                    .iter()
+                    .find(|m| m.id == model_id)
+                    .cloned()
+                    .unwrap_or_else(|| ModelInfo {
+                        id: model_id.clone(),
+                        name: model_id,
+                        provider: self.backend.badge().to_string(),
+                        reasoning: true,
+                        context_window: 0,
+                        max_tokens: 0,
+                    });
+                self.pi_state.model = Some(matched);
             }
             RpcEvent::CommandResponse {
                 command,
@@ -2121,8 +2293,13 @@ impl App {
             }
             RpcEvent::AgentEnd => {
                 self.is_streaming = false;
-                if let Some(ChatItem::Assistant { streaming, .. }) = self.items.last_mut() {
-                    *streaming = false;
+                Self::finalize_streaming_items(&mut self.items);
+                if let Some(ls) = self
+                    .live_sessions
+                    .iter_mut()
+                    .find(|s| s.key == self.active_session_key)
+                {
+                    ls.is_streaming = false;
                 }
                 self.persist_active_session();
                 if self.config.notify_on_complete && !self.items.is_empty() {
@@ -2143,14 +2320,16 @@ impl App {
                 self.pending_actions.push(PendingAction::RefreshState);
             }
             RpcEvent::BackendSessionId(sid) => {
-                self.active_backend_session_id = Some(sid);
-                self.persist_active_session();
+                if self.active_backend_session_id.as_deref() != Some(sid.as_str()) {
+                    self.active_backend_session_id = Some(sid);
+                    self.persist_active_session();
+                }
             }
             RpcEvent::ThoughtLevels { levels, current } => {
                 self.agy_thought_levels = Some(levels);
                 if !current.is_empty() {
                     self.pi_state.thinking_level = current;
-                } else if self.backend == BackendKind::Agy {
+                } else if matches!(self.backend, BackendKind::Agy | BackendKind::OpenCode) {
                     self.pi_state.thinking_level.clear();
                 }
             }
@@ -2193,7 +2372,7 @@ impl App {
                 } else {
                     self.items.push(ChatItem::Assistant {
                         thinking: delta,
-                        thinking_expanded: false,
+                        thinking_expanded: self.config.auto_expand_thinking,
                         text: String::new(),
                         streaming: true,
                     });
@@ -2205,7 +2384,7 @@ impl App {
                 } else {
                     self.items.push(ChatItem::Assistant {
                         thinking: String::new(),
-                        thinking_expanded: false,
+                        thinking_expanded: self.config.auto_expand_thinking,
                         text: delta,
                         streaming: true,
                     });
@@ -2218,7 +2397,10 @@ impl App {
                 if let Some(ChatItem::Assistant { streaming, .. }) = self.items.last_mut() {
                     *streaming = false;
                 }
-                if let Some(u) = usage {
+                if let Some(mut u) = usage {
+                    if u.total == 0 {
+                        u.total = u.input.saturating_add(u.output);
+                    }
                     if u.total > 0 {
                         self.total_tokens = u;
                     }
@@ -2237,6 +2419,9 @@ impl App {
                 tool_name,
                 args,
             } => {
+                if let Some(ChatItem::Assistant { streaming, .. }) = self.items.last_mut() {
+                    *streaming = false;
+                }
                 if tool_may_edit_files(&tool_name, &args) {
                     self.turn_may_edit = true;
                 }
@@ -2272,7 +2457,9 @@ impl App {
                 is_error,
                 duration_ms,
             } => {
-                if let Some(ChatItem::ToolCall {
+                let completed_may_edit = if let Some(ChatItem::ToolCall {
+                    name,
+                    args,
                     output: out_ref,
                     is_error: err_ref,
                     running,
@@ -2282,11 +2469,17 @@ impl App {
                     ChatItem::ToolCall { id, .. } => id == &tool_call_id,
                     _ => false,
                 }) {
+                    let may_edit = tool_may_edit_files(name, args);
                     *out_ref = output;
                     *err_ref = is_error;
                     *running = false;
                     *dur = duration_ms;
+                    may_edit
                 } else {
+                    let may_edit = tool_may_edit_files(&tool_name, &Value::Null);
+                    if may_edit {
+                        self.turn_may_edit = true;
+                    }
                     self.items.push(ChatItem::ToolCall {
                         id: tool_call_id,
                         name: tool_name,
@@ -2297,8 +2490,9 @@ impl App {
                         duration_ms,
                         expanded: false,
                     });
-                }
-                if self.turn_may_edit {
+                    may_edit
+                };
+                if completed_may_edit {
                     self.refresh_git_and_files();
                 }
             }
@@ -2311,10 +2505,18 @@ impl App {
                 self.toast("Context compacted");
             }
             RpcEvent::Stderr(msg) => {
-                self.toast(format!("pi: {msg}"));
+                self.toast(format!("{}: {msg}", self.backend.badge()));
             }
             RpcEvent::ProcessExited(code) => {
                 self.is_streaming = false;
+                Self::finalize_streaming_items(&mut self.items);
+                if let Some(ls) = self
+                    .live_sessions
+                    .iter_mut()
+                    .find(|s| s.key == self.active_session_key)
+                {
+                    ls.is_streaming = false;
+                }
                 self.items.push(ChatItem::System {
                     text: format!("{} exited ({code:?})", self.backend.label()),
                     is_error: true,
@@ -2330,170 +2532,49 @@ impl App {
         }
         self.input.clear();
         self.cursor = 0;
+        self.composer_select = None;
         self.history_idx = None;
         self.completion_items.clear();
         self.completion_trigger = None;
 
-        // Handle local slash commands
-        if let Some(cmd_line) = raw.strip_prefix('/') {
-            let mut parts = cmd_line.splitn(2, ' ');
-            let cmd = parts.next().unwrap_or("").trim();
-            let arg = parts.next().unwrap_or("").trim();
-            match cmd {
-                "new" | "clear" => {
-                    self.start_new_session();
+        // Forward all slash commands directly to the active agent.
+        // Only Pi's native `/compact` uses a dedicated RPC method rather than `prompt`.
+        if self.backend == BackendKind::Pi {
+            if let Some(cmd_line) = raw.strip_prefix('/') {
+                let cmd = cmd_line.split_whitespace().next().unwrap_or("").trim();
+                if cmd == "compact" {
+                    self.pending_actions.push(PendingAction::Compact);
+                    self.toast("Compacting session…");
                     return;
                 }
-                "customize" | "settings" | "config" => {
-                    self.open_customizations();
-                    return;
-                }
-                "theme" => {
-                    self.config.theme = self.config.theme.next();
-                    set_theme_preset(self.config.theme);
-                    self.config.save();
-                    self.toast(format!("Theme: {}", self.config.theme.label()));
-                    return;
-                }
-                "model" | "models" => {
-                    self.open_model_picker();
-                    return;
-                }
-                "think" | "thinking" => {
-                    if !self.backend.capabilities().supports_thinking() {
-                        self.toast(format!(
-                            "{}: thinking is {}",
-                            self.backend.badge(),
-                            self.backend.thinking_unavailable_note()
-                        ));
-                    } else if arg.is_empty() {
-                        self.cycle_thinking();
-                    } else {
-                        self.set_thinking(arg);
-                    }
-                    return;
-                }
-                "compact" => {
-                    if !self.backend.capabilities().supports_compact {
-                        self.toast(format!(
-                            "{} does not support /compact",
-                            self.backend.label()
-                        ));
-                    } else {
-                        self.pending_actions.push(PendingAction::Compact);
-                        self.toast("Compacting session…");
-                    }
-                    return;
-                }
-                "sidebar" => {
-                    self.show_sidebar = !self.show_sidebar;
-                    return;
-                }
-                "diff" | "review" | "inspector" => {
-                    self.show_inspector = !self.show_inspector;
-                    self.inspector_tab = InspectorTab::Diffs;
-                    self.refresh_git_and_files();
-                    return;
-                }
-                "delta" => {
-                    let f = self
-                        .git
-                        .files
-                        .get(self.selected_diff_file)
-                        .map(|d| d.path.clone());
-                    self.pending_actions
-                        .push(PendingAction::RunExternal(ExternalTool::DeltaDiff(f)));
-                    return;
-                }
-                "fzf" => {
-                    self.pending_actions
-                        .push(PendingAction::RunExternal(ExternalTool::FzfMention));
-                    return;
-                }
-                "yazi" | "files" => {
-                    self.pending_actions
-                        .push(PendingAction::RunExternal(ExternalTool::Yazi));
-                    return;
-                }
-                "edit" if !arg.is_empty() => {
-                    self.pending_actions
-                        .push(PendingAction::RunExternal(ExternalTool::Editor(
-                            arg.to_string(),
-                        )));
-                    return;
-                }
-                "rename" if !arg.is_empty() => {
-                    self.pending_actions
-                        .push(PendingAction::RenameSession(arg.to_string()));
-                    self.toast(format!("Renamed session: {arg}"));
-                    return;
-                }
-                "commit" => {
-                    if arg.is_empty() {
-                        self.open_git_commit_modal();
-                    } else {
-                        self.submit_git_commit(arg);
-                    }
-                    return;
-                }
-                "wt" | "worktree" => {
-                    self.handle_worktree_command(arg);
-                    return;
-                }
-                "perm" | "permissions" | "policy" => {
-                    let caps = self.backend.capabilities();
-                    if !caps.supports_permissions() {
-                        self.toast(format!(
-                            "{} does not support permission policies",
-                            self.backend.label()
-                        ));
-                    } else if arg.is_empty() {
-                        self.cycle_permission_policy();
-                    } else if let Some(pol) = PermissionPolicy::parse_name(arg) {
-                        self.set_permission_policy(pol);
-                    } else {
-                        let allowed: Vec<&str> = caps
-                            .permissions
-                            .iter()
-                            .map(|p| match p {
-                                PermissionPolicy::FullAuto => "turbo",
-                                PermissionPolicy::Ask => "ask",
-                                PermissionPolicy::ReadOnly => "readonly",
-                            })
-                            .collect();
-                        self.toast(format!("Usage: /perm [{}]", allowed.join(" | ")));
-                    }
-                    return;
-                }
-                "turbo" => {
-                    self.set_permission_policy(PermissionPolicy::FullAuto);
-                    return;
-                }
-                "schedule" | "sched" => {
-                    self.handle_schedule_command(arg);
-                    return;
-                }
-                "abort" | "stop" => {
-                    self.pending_actions.push(PendingAction::Abort);
-                    self.toast("Stopping agent…");
-                    return;
-                }
-                "help" => {
-                    self.modal = ActiveModal::Help;
-                    return;
-                }
-                "quit" | "exit" => {
-                    self.should_quit = true;
-                    return;
-                }
-                _ => {} // Forward other slash commands directly to Pi
             }
         }
 
+        self.send_prompt_text(raw, true);
+    }
+
+    pub fn send_prompt_text(&mut self, raw: String, record_history: bool) {
+        if raw.trim().is_empty() {
+            return;
+        }
+
+        // Guard against steering on backends that do not support steering while streaming.
+        if self.is_streaming && !self.backend.capabilities().supports_steer {
+            self.toast(format!(
+                "{} is still running — wait for turn to finish or press Esc to stop",
+                self.backend.badge()
+            ));
+            // Restore input if this was an interactive user submission so text is not lost.
+            if record_history && self.input.is_empty() {
+                self.input = raw;
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
         // Pi has no session mode, so Plan/Ask is an instruction on that prompt only.
-        // Other agents apply mode on the session or the next CLI invocation. Putting the
-        // banner in the transcript makes the model quote a mode the pill no longer shows.
-        let outbound = if self.backend == BackendKind::Pi {
+        // Never prepend the banner before a native `/command` so Pi executes the command.
+        let outbound = if self.backend == BackendKind::Pi && !raw.starts_with('/') {
             match self.agent_mode {
                 AgentMode::Agent => raw.clone(),
                 AgentMode::Plan => format!(
@@ -2507,7 +2588,9 @@ impl App {
             raw.clone()
         };
 
-        self.prompt_history.push(raw.clone());
+        if record_history {
+            self.prompt_history.push(raw.clone());
+        }
         let pin_dir = self
             .active_worktree_repo
             .clone()
@@ -2529,14 +2612,10 @@ impl App {
     }
 
     pub fn start_new_session(&mut self) {
-        self.items.clear();
-        self.chat_scroll = 0;
-        self.chat_auto_scroll = true;
-        self.total_tokens = TokenUsage::default();
-        self.active_session_path = None;
+        // Do NOT clear `self.items` eagerly here — `PendingAction::NewSession` snapshots
+        // and persists the previous conversation first, then resets active state on spawn.
         self.pending_actions.push(PendingAction::NewSession);
         self.focus = FocusPane::Composer;
-        self.toast("Started new agent session");
     }
 
     pub fn activate_sidebar_row(&mut self, row: SidebarRow) {
@@ -2580,6 +2659,15 @@ impl App {
                                 self.active_backend_session_id = saved.backend_session_id.clone();
                                 self.active_session_path = Some(session.path.clone());
                                 self.backend = saved.backend;
+                                self.is_streaming = false;
+                                self.turn_may_edit = false;
+                                self.provisional_session_retired = false;
+                                self.agy_thought_levels = None;
+                                self.pi_commands.clear();
+                                self.pi_state = PiState::default();
+                                self.total_tokens = TokenUsage::default();
+                                self.chat_select = None;
+                                self.composer_select = None;
                                 if let Some(ref wt) = saved.worktree_path {
                                     if wt.is_dir() {
                                         self.active_worktree_repo = Some(saved.cwd.clone());
@@ -2594,6 +2682,7 @@ impl App {
                                 }
                                 self.chat_auto_scroll = true;
                                 self.terminal = None;
+                                self.sync_active_backend_capabilities();
                                 self.refresh_git_and_files();
                                 self.pending_actions.push(PendingAction::SwitchSession {
                                     path: session.path,
@@ -2644,23 +2733,45 @@ impl App {
                             })
                             .collect();
                         self.active_session_path = Some(session.path.clone());
-                        self.active_worktree_repo = None;
+                        self.backend = BackendKind::Pi;
+                        self.is_streaming = false;
+                        self.turn_may_edit = false;
+                        self.provisional_session_retired = false;
+                        self.agy_thought_levels = None;
+                        self.pi_commands.clear();
+                        self.pi_state = PiState::default();
+                        self.total_tokens = TokenUsage::default();
+                        self.chat_select = None;
+                        self.composer_select = None;
+                        self.terminal = None;
+                        if let Some(ref wt) = session.worktree_path {
+                            if wt.is_dir() {
+                                self.active_worktree_repo = Some(session.cwd.clone());
+                                self.cwd = wt.clone();
+                            } else {
+                                self.active_worktree_repo = None;
+                                self.cwd = session.cwd.clone();
+                            }
+                        } else {
+                            self.active_worktree_repo = None;
+                            self.cwd = session.cwd.clone();
+                        }
                         self.active_unified_id = if session.id.is_empty() {
                             session.path.display().to_string()
                         } else {
                             session.id.clone()
                         };
                         self.active_backend_session_id = Some(session.path.display().to_string());
-                        self.cwd = session.cwd.clone();
                         self.chat_auto_scroll = true;
+                        self.sync_active_backend_capabilities();
                         self.refresh_git_and_files();
                         self.pending_actions.push(PendingAction::SwitchSession {
                             path: session.path,
-                            cwd: session.cwd,
+                            cwd: self.cwd.clone(),
                             backend: BackendKind::Pi,
                             is_unified: false,
                             backend_session_id: None,
-                            worktree_path: None,
+                            worktree_path: session.worktree_path,
                             model_id: None,
                         });
                         self.toast(format!("Loaded: {}", session.title));
@@ -2746,12 +2857,11 @@ impl App {
         let formatted = format_diff_review_comment(file, diff_line, comment);
         self.modal = ActiveModal::None;
         self.focus = FocusPane::Composer;
+        self.cursor = self.input.len();
         if !self.input.is_empty() && !self.input.ends_with('\n') {
-            self.insert_char('\n');
+            self.insert_str("\n");
         }
-        for ch in formatted.chars() {
-            self.insert_char(ch);
-        }
+        self.insert_str(&formatted);
         self.toast(format!("Added review comment on {file} to composer"));
     }
 
@@ -2897,7 +3007,10 @@ impl App {
 
     /// Check if any scheduled task is due and auto-submit its prompt when the agent is idle.
     pub fn poll_scheduler(&mut self) {
-        if self.is_streaming || self.scheduler.is_empty() {
+        if self.is_streaming
+            || self.scheduler.is_empty()
+            || !matches!(self.modal, ActiveModal::None)
+        {
             return;
         }
         if let Some((id, prompt, recurring)) = self.scheduler.take_due(Instant::now()) {
@@ -2906,13 +3019,7 @@ impl App {
                 text: format!("⏰ Running scheduled task #{id} ({tag})"),
                 is_error: false,
             });
-            let saved_input = std::mem::take(&mut self.input);
-            let saved_cursor = self.cursor;
-            self.input = prompt;
-            self.cursor = self.input.len();
-            self.submit_composer();
-            self.input = saved_input;
-            self.cursor = saved_cursor;
+            self.send_prompt_text(prompt, false);
             self.toast(format!("⏰ Triggered scheduled task #{id}"));
         }
     }
@@ -2971,7 +3078,7 @@ impl App {
     }
 
     pub fn active_thinking_levels(&self) -> Vec<String> {
-        if self.backend == BackendKind::Agy {
+        if matches!(self.backend, BackendKind::Agy | BackendKind::OpenCode) {
             if let Some(levels) = &self.agy_thought_levels {
                 return levels.clone();
             }
@@ -3033,6 +3140,8 @@ impl App {
     /// Apply a model from the picker and keep thinking inside what that model accepts.
     pub fn apply_model_choice(&mut self, model: ModelInfo) {
         let name = model.display_name().to_string();
+        // Reset cached ACP thought levels so the new model's levels apply immediately until ACP pushes an update.
+        self.agy_thought_levels = None;
         self.pi_state.model = Some(model.clone());
         self.pending_actions.push(PendingAction::SetModel {
             provider: model.provider,
@@ -3040,6 +3149,7 @@ impl App {
         });
         let levels = self.backend.thinking_levels_for(&model.id);
         if levels.is_empty() {
+            self.pi_state.thinking_level.clear();
             self.toast(format!("Model: {name}"));
             return;
         }
@@ -3051,7 +3161,7 @@ impl App {
         let fallback = levels
             .iter()
             .copied()
-            .find(|l| *l == "medium" || *l == "low")
+            .find(|l| *l == "medium" || *l == "default" || *l == "low")
             .unwrap_or(levels[0]);
         self.pi_state.thinking_level = fallback.to_string();
         self.pending_actions
@@ -3110,33 +3220,79 @@ pub fn tool_may_edit_files(name: &str, args: &serde_json::Value) -> bool {
         "read" | "grep" | "find" | "ls" | "glob" | "list" | "webfetch" | "web_fetch"
         | "websearch" => false,
         "bash" | "shell" | "exec" => {
-            !shell_command_is_read_only(args.get("command").and_then(|v| v.as_str()).unwrap_or(""))
+            let cmd = args
+                .get("command")
+                .or_else(|| args.get("cmd"))
+                .or_else(|| args.get("script"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            !shell_command_is_read_only(cmd)
         }
         _ => true,
     }
 }
 
-fn shell_command_is_read_only(cmd: &str) -> bool {
-    let t = cmd.trim();
+fn single_shell_stage_is_read_only(stage: &str) -> bool {
+    let t = stage
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
     if t.is_empty() {
-        return true;
-    }
-    if t.contains('>') || t.contains(">>") {
         return false;
     }
-    let head = t
-        .split(|c: char| c.is_whitespace() || c == '|' || c == ';' || c == '&')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('(');
+    let tokens: Vec<&str> = t.split_whitespace().collect();
+    let Some(head) = tokens.first().copied() else {
+        return false;
+    };
     let base = head.rsplit('/').next().unwrap_or(head);
     if base == "git" {
-        let rest = t.trim_start_matches("git").trim();
-        let sub = rest.split_whitespace().next().unwrap_or("");
+        // Skip leading global flags like `-C dir`
+        let mut idx = 1;
+        while idx < tokens.len() && tokens[idx].starts_with('-') {
+            if matches!(tokens[idx], "-C" | "-c" | "--git-dir" | "--work-tree") {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        let sub = tokens.get(idx).copied().unwrap_or("");
+        if sub == "branch" {
+            // Only read-only if listing branches (no -d/-D/-m/-M/-c/-f or branch-name creation)
+            return tokens[idx + 1..].iter().all(|a| {
+                matches!(
+                    *a,
+                    "-a" | "--all"
+                        | "-r"
+                        | "--remotes"
+                        | "-v"
+                        | "-vv"
+                        | "--list"
+                        | "--show-current"
+                )
+            });
+        }
         return matches!(
             sub,
-            "status" | "diff" | "log" | "show" | "rev-parse" | "branch" | "ls-files"
-        );
+            "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "describe" | "tag"
+        ) && (sub != "tag"
+            || tokens[idx + 1..]
+                .iter()
+                .all(|a| *a == "-l" || *a == "--list"));
+    }
+    if base == "find"
+        && tokens
+            .iter()
+            .any(|a| matches!(*a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"))
+    {
+        return false;
+    }
+    if matches!(base, "sort" | "sed")
+        && tokens
+            .iter()
+            .any(|a| *a == "-o" || *a == "-i" || a.starts_with("-i"))
+    {
+        return false;
     }
     matches!(
         base,
@@ -3161,13 +3317,53 @@ fn shell_command_is_read_only(cmd: &str) -> bool {
             | "sort"
             | "uniq"
             | "cut"
+            | "tr"
+            | "awk"
+            | "uname"
+            | "date"
+            | "id"
+            | "hostname"
     )
+}
+
+fn shell_command_is_read_only(cmd: &str) -> bool {
+    let t = cmd.trim();
+    // Unknown / missing command payload -> conservatively assume it may edit files.
+    if t.is_empty() {
+        return false;
+    }
+    // Redirections, subshells, command chaining, or backgrounding may mutate files.
+    if t.contains('>')
+        || t.contains(';')
+        || t.contains("&&")
+        || t.contains("||")
+        || t.contains('&')
+        || t.contains('`')
+        || t.contains("$(")
+        || t.contains('\n')
+    {
+        return false;
+    }
+    // Every stage in a pipeline (`a | b | c`) must individually be read-only.
+    t.split('|').all(single_shell_stage_is_read_only)
 }
 
 impl App {
     pub fn insert_char(&mut self, ch: char) {
         self.input.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+        self.composer_select = None;
+        self.update_completions();
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        let clean: String = s.chars().filter(|&c| c != '\r').collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.input.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+        self.composer_select = None;
         self.update_completions();
     }
 
@@ -3182,6 +3378,7 @@ impl App {
             .unwrap_or(0);
         self.input.drain(prev..self.cursor);
         self.cursor = prev;
+        self.composer_select = None;
         self.update_completions();
     }
 
@@ -3195,6 +3392,7 @@ impl App {
             .map(|(i, _)| self.cursor + i)
             .unwrap_or(self.input.len());
         self.input.drain(self.cursor..next);
+        self.composer_select = None;
         self.update_completions();
     }
 
@@ -3220,100 +3418,60 @@ impl App {
         }
     }
 
+    /// Return strictly the active agent's native slash commands (`(/name, description)`).
+    /// `agent-tui` UI commands live in the `Ctrl+K` Command Palette instead of `/`.
+    pub fn active_agent_slash_commands(&self) -> Vec<(String, String)> {
+        let caps = self.backend.capabilities();
+        let mut cmds: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        if caps.supports_backend_commands {
+            for c in &self.pi_commands {
+                let name = c.name.trim().trim_start_matches('/');
+                if name.is_empty() {
+                    continue;
+                }
+                let key = name.to_ascii_lowercase();
+                if seen.insert(key) {
+                    cmds.push((format!("/{name}"), c.description.clone()));
+                }
+            }
+        }
+        // Pi exposes `/compact` as a native RPC command in addition to `get_commands` extensions/skills.
+        if self.backend == BackendKind::Pi && seen.insert("compact".to_string()) {
+            cmds.push(("/compact".to_string(), "Compact context window".to_string()));
+        }
+        cmds
+    }
+
     pub fn update_completions(&mut self) {
         self.completion_items.clear();
         self.completion_trigger = None;
         self.completion_selected = 0;
 
         let before = &self.input[..self.cursor];
-        // Slash command at start of input
+        // Slash command at start of input: strictly the active agent's native slash commands.
         if let Some(rest) = before.strip_prefix('/') {
-            if !rest.contains(' ') && !rest.contains('\n') {
+            if !rest.contains(' ') && !rest.contains('\n') && !rest.contains('\t') {
                 let q = rest.to_lowercase();
-                let caps = self.backend.capabilities();
-                let mut builtins = vec![
-                    ("/new".to_string(), "Start a new agent session".to_string()),
-                    ("/model".to_string(), "Switch LLM model".to_string()),
-                ];
-                if caps.supports_thinking() {
-                    builtins.push((
-                        "/think".to_string(),
-                        format!("Reasoning effort ({})", caps.thinking_levels.join(" / ")),
-                    ));
-                }
-                if caps.supports_compact {
-                    builtins.push(("/compact".to_string(), "Compact context window".to_string()));
-                }
-                builtins.extend([
-                    (
-                        "/diff".to_string(),
-                        "Toggle git diff review pane".to_string(),
-                    ),
-                    (
-                        "/delta".to_string(),
-                        "Open full side-by-side diff in delta".to_string(),
-                    ),
-                    (
-                        "/fzf".to_string(),
-                        "Fuzzy-pick @file with fzf + bat".to_string(),
-                    ),
-                    ("/yazi".to_string(), "Open yazi file manager".to_string()),
-                    (
-                        "/customize".to_string(),
-                        "Rules, MCP servers, extensions & theme settings".to_string(),
-                    ),
-                    ("/theme".to_string(), "Cycle color theme preset".to_string()),
-                    (
-                        "/edit ".to_string(),
-                        "Open file in $EDITOR / nvim / micro".to_string(),
-                    ),
-                    (
-                        "/sidebar".to_string(),
-                        "Toggle sessions sidebar".to_string(),
-                    ),
-                    ("/rename ".to_string(), "Rename current session".to_string()),
-                    (
-                        "/commit ".to_string(),
-                        "Commit staged git changes (or open modal)".to_string(),
-                    ),
-                    (
-                        "/wt ".to_string(),
-                        "Manage git worktrees (list / clean)".to_string(),
-                    ),
-                ]);
-                if caps.supports_permissions() {
-                    let allowed: Vec<&str> = caps
-                        .permissions
-                        .iter()
-                        .map(|p| match p {
-                            PermissionPolicy::FullAuto => "turbo",
-                            PermissionPolicy::Ask => "ask",
-                            PermissionPolicy::ReadOnly => "readonly",
-                        })
-                        .collect();
-                    builtins.push((
-                        "/perm ".to_string(),
-                        format!("Set permission policy ({})", allowed.join(" / ")),
-                    ));
-                }
-                builtins.extend([
-                    (
-                        "/schedule ".to_string(),
-                        "Schedule a prompt ([every] 15m <prompt> | list | clear)".to_string(),
-                    ),
-                    ("/abort".to_string(), "Stop running agent".to_string()),
-                    ("/help".to_string(), "Show keyboard shortcuts".to_string()),
-                    ("/quit".to_string(), "Exit agent-tui".to_string()),
-                ]);
-                if caps.supports_pi_commands {
-                    for c in &self.pi_commands {
-                        builtins.push((format!("/{}", c.name), c.description.clone()));
-                    }
-                }
-                self.completion_items = builtins
+                let mut matches: Vec<(bool, String, String)> = self
+                    .active_agent_slash_commands()
                     .into_iter()
-                    .filter(|(name, _)| name[1..].to_lowercase().contains(&q))
-                    .take(8)
+                    .filter_map(|(name, desc)| {
+                        let bare = name.strip_prefix('/').unwrap_or(&name).to_lowercase();
+                        if q.is_empty() || bare.contains(&q) {
+                            let is_prefix = bare.starts_with(&q);
+                            Some((is_prefix, name, desc))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                // Rank prefix matches ahead of substring matches, preserving original order otherwise.
+                matches.sort_by(|a, b| b.0.cmp(&a.0));
+                self.completion_items = matches
+                    .into_iter()
+                    .map(|(_, name, desc)| (name, desc))
                     .collect();
                 if !self.completion_items.is_empty() {
                     self.completion_trigger = Some((0, '/'));
@@ -3351,6 +3509,15 @@ impl App {
         let Some((start, _)) = self.completion_trigger else {
             return false;
         };
+        if start > self.cursor
+            || self.cursor > self.input.len()
+            || !self.input.is_char_boundary(start)
+            || !self.input.is_char_boundary(self.cursor)
+        {
+            self.completion_items.clear();
+            self.completion_trigger = None;
+            return false;
+        }
         let Some((chosen, _)) = self.completion_items.get(self.completion_selected).cloned() else {
             return false;
         };
@@ -3361,61 +3528,88 @@ impl App {
         };
         self.input.replace_range(start..self.cursor, &replacement);
         self.cursor = start + replacement.len();
+        self.composer_select = None;
         self.completion_items.clear();
         self.completion_trigger = None;
         true
     }
 
     #[allow(dead_code)]
-    pub fn palette_entries() -> Vec<(&'static str, &'static str, &'static str)> {
-        Self::palette_entries_for_backend(BackendKind::Pi)
-    }
-
     pub fn palette_entries_for_backend(
         kind: BackendKind,
     ) -> Vec<(&'static str, &'static str, &'static str)> {
+        Self::palette_entries_with_thinking(kind, kind.capabilities().supports_thinking())
+    }
+
+    /// Command palette entries synced to the active session's backend and model capabilities.
+    pub fn palette_entries(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        Self::palette_entries_with_thinking(self.backend, !self.active_thinking_levels().is_empty())
+    }
+
+    pub fn palette_entries_with_thinking(
+        kind: BackendKind,
+        supports_thinking: bool,
+    ) -> Vec<(&'static str, &'static str, &'static str)> {
         let caps = kind.capabilities();
         let mut entries = vec![
-            ("new", "New Agent Session", "Ctrl+N"),
+            (
+                "new_agent",
+                "New Conversation (Pick CLI / Folder)…",
+                "Ctrl+N",
+            ),
+            ("new", "Quick New Session (Current Folder)", ""),
+            ("switch_backend", "Switch Agent CLI (Cycle Backend)", ""),
             ("model", "Switch Model", "Alt+M / F4"),
         ];
-        if caps.supports_thinking() {
+        if supports_thinking {
             entries.push(("think", "Cycle Thinking Level", "Ctrl+T"));
         }
         if caps.modes.len() > 1 {
-            entries.push(("mode", "Cycle Mode (Agent / Plan / Ask)", "Shift+Tab"));
+            let mode_label = if caps.modes.contains(&AgentMode::Ask) {
+                "Cycle Mode (Agent / Plan / Ask)"
+            } else {
+                "Cycle Mode (Agent / Plan)"
+            };
+            entries.push(("mode", mode_label, "Shift+Tab"));
+        }
+        if caps.supports_permissions() {
+            entries.push(("perm", "Cycle Permission Policy", ""));
         }
         entries.extend([
+            ("abort", "Stop / Abort Running Agent", "Esc"),
+            ("rename", "Rename Active Conversation", ""),
+            ("archive", "Archive Active Conversation", ""),
+            ("automations", "Automations & Scheduled Prompts…", ""),
+            ("sched_clear", "Clear All Scheduled Prompts", ""),
             ("sidebar", "Toggle Sessions Sidebar", "Alt+B / Ctrl+B"),
-            ("inspector", "Toggle Diff / Files Inspector", "Ctrl+R"),
+            ("inspector", "Toggle Workspace Inspector", "Ctrl+R"),
+            ("diffs", "Open Inspector: Diffs", "Alt+3"),
+            ("terminal", "Open Inspector: Terminal", "Alt+3"),
             ("fzf", "Fuzzy Find @file (fzf + bat)", "Ctrl+F"),
             ("yazi", "Open File Manager (yazi)", "Ctrl+E"),
-            ("delta", "Open Full Diff Pager (delta)", "/delta"),
-            ("stage_all", "Git: Stage All Changes", "Shift+S (Diffs)"),
-            ("commit", "Git: Commit Staged Changes", "Shift+C / /commit"),
-            ("wt_list", "Git: List Active Worktrees", "/wt list"),
             (
-                "wt_clean",
-                "Git: Remove Active Session Worktree",
-                "/wt clean",
+                "edit_file",
+                "Edit Selected File in $EDITOR",
+                "e (Inspector)",
             ),
-        ]);
-        if caps.supports_permissions() {
-            entries.push(("perm", "Cycle Permission Policy", "/perm"));
-        }
-        entries.extend([
-            ("sched_list", "List Scheduled Tasks", "/schedule list"),
+            ("delta", "Open Full Diff Pager (delta)", "d (Diffs)"),
+            ("stage_all", "Git: Stage All Changes", "Shift+S (Diffs)"),
+            ("commit", "Git: Commit Staged Changes…", "Shift+C (Diffs)"),
+            ("wt_list", "Git: List Active Worktrees", ""),
+            ("wt_clean", "Git: Clean Active Session Worktree", ""),
+            ("wt_clean_force", "Git: Force-Clean Active Worktree", ""),
             (
                 "customize",
                 "Customizations (Rules / MCP / Extensions / Settings)",
                 "Alt+, / F6",
             ),
-            ("theme", "Cycle Color Theme", "/theme"),
+            ("theme", "Cycle Color Theme", ""),
+            ("toggle_mouse", "Toggle Mouse Capture", "F9"),
             ("toggle_think", "Expand/Collapse All Thinking Blocks", "F2"),
             ("toggle_tools", "Expand/Collapse All Tool Cards", "F3"),
         ]);
         if caps.supports_compact {
-            entries.push(("compact", "Compact Conversation Context", "/compact"));
+            entries.push(("compact", "Compact Conversation Context", ""));
         }
         entries.extend([
             ("refresh", "Refresh Git Diff & Sessions", "F5"),
@@ -3428,10 +3622,43 @@ impl App {
     pub fn execute_palette_action(&mut self, id: &str) {
         self.modal = ActiveModal::None;
         match id {
+            "new_agent" => self.open_new_agent_modal(),
             "new" => self.start_new_session(),
+            "switch_backend" => self.cycle_backend(),
             "model" => self.open_model_picker(),
             "think" => self.cycle_thinking(),
             "mode" => self.cycle_mode(),
+            "perm" => self.cycle_permission_policy(),
+            "abort" => {
+                self.pending_actions.push(PendingAction::Abort);
+                self.toast("Stopping agent…");
+            }
+            "rename" => {
+                self.save_active_session();
+                if let Some(live_idx) = self
+                    .live_sessions
+                    .iter()
+                    .position(|s| s.key == self.active_session_key)
+                {
+                    self.open_rename_conversation(ConversationTarget::Live { live_idx });
+                } else {
+                    self.toast("Start a conversation first to rename it");
+                }
+            }
+            "archive" => {
+                self.save_active_session();
+                if let Some(live_idx) = self
+                    .live_sessions
+                    .iter()
+                    .position(|s| s.key == self.active_session_key)
+                {
+                    self.archive_conversation(ConversationTarget::Live { live_idx });
+                } else {
+                    self.toast("No active conversation to archive");
+                }
+            }
+            "automations" => self.open_automations(),
+            "sched_clear" => self.handle_schedule_command("clear"),
             "sidebar" => self.show_sidebar = !self.show_sidebar,
             "inspector" => {
                 self.show_inspector = !self.show_inspector;
@@ -3439,12 +3666,39 @@ impl App {
                     self.refresh_git_and_files();
                 }
             }
+            "diffs" => {
+                self.show_inspector = true;
+                self.inspector_tab = InspectorTab::Diffs;
+                self.focus = FocusPane::Inspector;
+                self.refresh_git_and_files();
+            }
+            "terminal" => {
+                self.show_inspector = true;
+                self.inspector_tab = InspectorTab::Terminal;
+                self.focus = FocusPane::Inspector;
+            }
             "fzf" => self
                 .pending_actions
                 .push(PendingAction::RunExternal(ExternalTool::FzfMention)),
             "yazi" => self
                 .pending_actions
                 .push(PendingAction::RunExternal(ExternalTool::Yazi)),
+            "edit_file" => {
+                let target = match self.inspector_tab {
+                    InspectorTab::Diffs => self
+                        .git
+                        .files
+                        .get(self.selected_diff_file)
+                        .map(|d| d.path.clone()),
+                    _ => self.workspace_files.get(self.selected_file).cloned(),
+                };
+                if let Some(f) = target {
+                    self.pending_actions
+                        .push(PendingAction::RunExternal(ExternalTool::Editor(f)));
+                } else {
+                    self.toast("No file selected in Inspector");
+                }
+            }
             "delta" => {
                 let f = self
                     .git
@@ -3458,7 +3712,7 @@ impl App {
             "commit" => self.open_git_commit_modal(),
             "wt_list" => self.handle_worktree_command("list"),
             "wt_clean" => self.handle_worktree_command("clean"),
-            "perm" => self.cycle_permission_policy(),
+            "wt_clean_force" => self.handle_worktree_command("clean --force"),
             "sched_list" => self.handle_schedule_command("list"),
             "customize" => self.open_customizations(),
             "theme" => {
@@ -3466,6 +3720,9 @@ impl App {
                 set_theme_preset(self.config.theme);
                 self.config.save();
                 self.toast(format!("Theme: {}", self.config.theme.label()));
+            }
+            "toggle_mouse" => {
+                self.pending_actions.push(PendingAction::ToggleMouseCapture);
             }
             "toggle_think" => self.toggle_all_thinking(),
             "toggle_tools" => self.toggle_all_tools(),
@@ -3491,7 +3748,11 @@ mod tests {
     use serde_json::json;
 
     fn test_app() -> App {
-        let dir = std::env::temp_dir().join(format!("agent-tui-app-test-{}", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("agent-tui-app-test-{}-{seq}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(
             dir.join("hello.rs"),
@@ -3601,13 +3862,34 @@ mod tests {
     #[test]
     fn autocomplete_slash_and_at_file_mentions() {
         let mut app = test_app();
+        // `/` strictly lists the active agent's native slash commands (never agent-tui UI actions)
+        app.backend = BackendKind::Agy;
+        app.handle_rpc_event(RpcEvent::Commands(vec![
+            PiCommandInfo {
+                name: "goal".into(),
+                description: "Run until goal finished".into(),
+                source: "acp".into(),
+            },
+            PiCommandInfo {
+                name: "grill-me".into(),
+                description: "Interview to align on plan".into(),
+                source: "acp".into(),
+            },
+        ]));
+        for c in "/go".chars() {
+            app.insert_char(c);
+        }
+        assert_eq!(app.completion_items.len(), 1);
+        assert_eq!(app.completion_items[0].0, "/goal");
+        assert!(app.accept_completion());
+        assert_eq!(app.input, "/goal ");
+
+        // Typing a TUI action name like `/customize` does not match agent slash commands
+        app.clear_input();
         for c in "/cus".chars() {
             app.insert_char(c);
         }
-        assert!(!app.completion_items.is_empty());
-        assert_eq!(app.completion_items[0].0, "/customize");
-        assert!(app.accept_completion());
-        assert_eq!(app.input, "/customize ");
+        assert!(app.completion_items.is_empty());
 
         app.clear_input();
         for c in "check @hel".chars() {
@@ -3634,15 +3916,35 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // Antigravity applies mode on the session. The prompt must not carry a fake banner.
-        app.backend = BackendKind::Agy;
-        app.agent_mode = AgentMode::Ask;
+        // Native slash commands on Pi must NOT be prefixed with `[PLAN MODE]`
         app.is_streaming = false;
-        app.input = "what can you do".into();
+        app.input = "/mcp".into();
         app.submit_composer();
         match app.pending_actions.pop() {
             Some(PendingAction::SendPrompt(msg)) => {
-                assert_eq!(msg, "what can you do");
+                assert_eq!(msg, "/mcp");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Pi native `/compact` dispatches RPC Compact
+        app.is_streaming = false;
+        app.input = "/compact".into();
+        app.submit_composer();
+        assert!(matches!(
+            app.pending_actions.pop(),
+            Some(PendingAction::Compact)
+        ));
+
+        // Antigravity applies mode on the session and forwards its own `/compact` verbatim!
+        app.backend = BackendKind::Agy;
+        app.agent_mode = AgentMode::Ask;
+        app.is_streaming = false;
+        app.input = "/compact".into();
+        app.submit_composer();
+        match app.pending_actions.pop() {
+            Some(PendingAction::SendPrompt(msg)) => {
+                assert_eq!(msg, "/compact");
                 assert!(!msg.contains("ASK MODE"));
             }
             other => panic!("unexpected: {other:?}"),
@@ -3655,7 +3957,7 @@ mod tests {
         );
 
         app.backend = BackendKind::Pi;
-        // Steering while streaming
+        // Steering while streaming on Pi (supports_steer == true)
         app.is_streaming = true;
         app.agent_mode = AgentMode::Ask;
         app.input = "stop and explain".into();
@@ -3665,18 +3967,15 @@ mod tests {
             Some(PendingAction::Steer(_))
         ));
 
-        // Local slash commands
-        app.input = "/customize".into();
-        app.submit_composer();
+        // TUI actions execute via Ctrl+K Command Palette (not `/` in chat composer)
+        app.execute_palette_action("customize");
         assert!(matches!(app.modal, ActiveModal::Customizations { .. }));
 
-        app.input = "/sidebar".into();
         let prev = app.show_sidebar;
-        app.submit_composer();
+        app.execute_palette_action("sidebar");
         assert_eq!(app.show_sidebar, !prev);
 
-        app.input = "/quit".into();
-        app.submit_composer();
+        app.execute_palette_action("quit");
         assert!(app.should_quit);
     }
 
@@ -4163,21 +4462,18 @@ mod tests {
         app.toggle_stage_selected_diff();
         assert!(app.git.files[0].staged);
 
-        app.input = "/commit feat: update in worktree".into();
-        app.submit_composer();
+        app.submit_git_commit("feat: update in worktree");
         assert!(app.git.files.is_empty());
 
-        // `/wt list` adds a system message listing worktrees
-        app.input = "/wt list".into();
-        app.submit_composer();
+        // Palette `wt_list` adds a system message listing worktrees
+        app.execute_palette_action("wt_list");
         assert!(app.items.iter().any(|it| matches!(
             it,
             ChatItem::System { text, is_error: false } if text.contains("Git worktrees:")
         )));
 
-        // `/wt clean` removes clean worktree and returns App to main repo
-        app.input = "/wt clean".into();
-        app.submit_composer();
+        // Palette `wt_clean` removes clean worktree (and deletes its `agent/*` branch) and returns App to main repo
+        app.execute_palette_action("wt_clean");
         assert!(app.active_worktree_repo.is_none());
         assert_eq!(
             std::fs::canonicalize(&app.cwd).unwrap(),
@@ -4212,17 +4508,15 @@ mod tests {
         // Default permission policy is Turbo (FullAuto)
         assert_eq!(app.permission_policy, PermissionPolicy::FullAuto);
 
-        // Slash commands switch permission policy
-        app.input = "/perm ask".into();
-        app.submit_composer();
+        // Permission policy switches via API / palette
+        app.set_permission_policy(PermissionPolicy::Ask);
         assert_eq!(app.permission_policy, PermissionPolicy::Ask);
         assert!(matches!(
             app.pending_actions.pop(),
             Some(PendingAction::SetPermissionPolicy(PermissionPolicy::Ask))
         ));
 
-        app.input = "/turbo".into();
-        app.submit_composer();
+        app.set_permission_policy(PermissionPolicy::FullAuto);
         assert_eq!(app.permission_policy, PermissionPolicy::FullAuto);
 
         // Switching to Cursor clamps unsupported ReadOnly policy back to FullAuto
@@ -4264,9 +4558,8 @@ mod tests {
             .iter()
             .any(|a| matches!(a, PendingAction::Notify(_))));
 
-        // Scheduler: add via /schedule, list, defer while streaming, fire when idle
-        app.input = "/schedule 1s check status".into();
-        app.submit_composer();
+        // Scheduler: add via handle_schedule_command (Automations modal), list, defer while streaming, fire when idle
+        app.handle_schedule_command("1s check status");
         assert_eq!(app.scheduler.len(), 1);
 
         // Add an already-due task to verify poll_scheduler fires only when idle
@@ -4292,8 +4585,7 @@ mod tests {
             .iter()
             .any(|a| matches!(a, PendingAction::SendPrompt(p) if p.contains("auto ping"))));
 
-        app.input = "/schedule clear".into();
-        app.submit_composer();
+        app.execute_palette_action("sched_clear");
         assert!(app.scheduler.is_empty());
     }
 
@@ -4431,9 +4723,14 @@ mod tests {
     fn slash_commands_palette_and_new_agent_form_sync_to_backend_capabilities() {
         let mut app = test_app();
 
-        // Pi: /compact and /think are offered; /perm is NOT offered
+        // Pi: `/` strictly lists Pi's native commands (`/compact` + discovered `get_commands`), never TUI commands
         app.backend = BackendKind::Pi;
         app.sync_active_backend_capabilities();
+        app.handle_rpc_event(RpcEvent::Commands(vec![PiCommandInfo {
+            name: "mcp".into(),
+            description: "Manage MCP servers".into(),
+            source: "extension".into(),
+        }]));
         app.input = "/".into();
         app.cursor = 1;
         app.update_completions();
@@ -4443,7 +4740,8 @@ mod tests {
             .map(|(c, _)| c.clone())
             .collect();
         assert!(pi_cmds.iter().any(|c| c == "/compact"));
-        assert!(pi_cmds.iter().any(|c| c == "/think"));
+        assert!(pi_cmds.iter().any(|c| c == "/mcp"));
+        assert!(!pi_cmds.iter().any(|c| c == "/sidebar" || c == "/yazi"));
 
         let pi_pal: Vec<&str> = App::palette_entries_for_backend(BackendKind::Pi)
             .into_iter()
@@ -4451,28 +4749,49 @@ mod tests {
             .collect();
         assert!(pi_pal.contains(&"compact"));
         assert!(pi_pal.contains(&"think"));
+        assert!(pi_pal.contains(&"switch_backend"));
+        assert!(pi_pal.contains(&"automations"));
         assert!(!pi_pal.contains(&"perm"));
 
-        // Agy: /perm is offered; /compact and /think are NOT offered
+        // Agy: `/` strictly lists ACP `available_commands_update` commands; Command Palette has perm & think
         app.backend = BackendKind::Agy;
+        app.pi_commands.clear();
         app.sync_active_backend_capabilities();
-        app.input = "/comp".into();
-        app.cursor = 5;
+        app.handle_rpc_event(RpcEvent::Commands(vec![
+            PiCommandInfo {
+                name: "goal".into(),
+                description: "Run until finished".into(),
+                source: "acp".into(),
+            },
+            PiCommandInfo {
+                name: "compact".into(),
+                description: "Compact conversation".into(),
+                source: "acp".into(),
+            },
+        ]));
+        app.input = "/".into();
+        app.cursor = 1;
+        app.update_completions();
+        assert_eq!(app.completion_items.len(), 2);
+        assert!(app.completion_items.iter().any(|(c, _)| c == "/goal"));
+        assert!(app.completion_items.iter().any(|(c, _)| c == "/compact"));
+        assert!(!app.completion_items.iter().any(|(c, _)| c == "/perm "));
+
+        // Cursor: exposes no native slash commands -> `/` shows empty list
+        app.backend = BackendKind::Cursor;
+        app.sync_active_backend_capabilities();
+        app.input = "/".into();
+        app.cursor = 1;
         app.update_completions();
         assert!(app.completion_items.is_empty());
-
-        app.input = "/perm".into();
-        app.cursor = 5;
-        app.update_completions();
-        assert!(app.completion_items.iter().any(|(c, _)| c == "/perm "));
 
         let agy_pal: Vec<&str> = App::palette_entries_for_backend(BackendKind::Agy)
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
         assert!(agy_pal.contains(&"perm"));
+        assert!(agy_pal.contains(&"think"));
         assert!(!agy_pal.contains(&"compact"));
-        assert!(!agy_pal.contains(&"think"));
 
         // NewAgentForm syncs parameters when switching backend & keeps worktree locked ON in git repos
         let mut form = NewAgentForm {
@@ -4497,5 +4816,179 @@ mod tests {
             PermissionPolicy::FullAuto,
             "Cursor does not support ReadOnly, must clamp to FullAuto"
         );
+    }
+
+    #[test]
+    fn matrix_invariants_and_crash_safety_regressions() {
+        // 1. Every backend x representative model: `/` never exposes agent-tui UI commands,
+        //    and palette/capabilities/thinking stay consistent.
+        let tui_cmds = [
+            "/sidebar",
+            "/yazi",
+            "/customize",
+            "/wt",
+            "/perm",
+            "/quit",
+            "/diff",
+        ];
+        let sample_models = [
+            "gemini-4-neon",
+            "ihub/qwen3.8-27b",
+            "north-mini",
+            "claude-opus",
+            "gpt-5.3-codex",
+            "auto",
+            "default",
+        ];
+        for kind in BackendKind::ALL {
+            for mid in sample_models {
+                let mut app = test_app();
+                app.backend = kind;
+                app.pi_state.model = Some(ModelInfo {
+                    id: mid.into(),
+                    name: mid.into(),
+                    provider: kind.badge().into(),
+                    reasoning: true,
+                    context_window: 0,
+                    max_tokens: 0,
+                });
+                app.sync_active_backend_capabilities();
+                app.input = "/".into();
+                app.cursor = 1;
+                app.update_completions();
+                for forbidden in tui_cmds {
+                    assert!(
+                        !app.completion_items
+                            .iter()
+                            .any(|(c, _)| c.trim() == forbidden),
+                        "Backend {kind:?} model {mid} leaked TUI command {forbidden} into `/`"
+                    );
+                }
+                let pal = app.palette_entries();
+                let has_think = !app.active_thinking_levels().is_empty();
+                assert_eq!(
+                    pal.iter().any(|(id, _, _)| *id == "think"),
+                    has_think,
+                    "Palette `think` out of sync with active_thinking_levels for {kind:?}/{mid}"
+                );
+                assert_eq!(
+                    pal.iter().any(|(id, _, _)| *id == "perm"),
+                    kind.capabilities().supports_permissions(),
+                    "Palette `perm` out of sync for {kind:?}"
+                );
+                assert!(pal.iter().any(|(id, _, _)| *id == "switch_backend"));
+                assert!(pal.iter().any(|(id, _, _)| *id == "automations"));
+                assert!(pal.iter().any(|(id, _, _)| *id == "abort"));
+            }
+        }
+
+        // 2. Ctrl+W on multi-byte UTF-8 whitespace (NBSP + CJK space) must never panic
+        let mut app = test_app();
+        app.insert_str("hello\u{00A0}world\u{3000}test");
+        app.delete_prev_word();
+        assert_eq!(app.input, "hello\u{00A0}world\u{3000}");
+        app.delete_prev_word();
+        assert_eq!(app.input, "hello\u{00A0}");
+
+        // 3. Home + accept_completion while popup open must never panic
+        app.clear_input();
+        app.insert_str("check @hel");
+        assert!(app.completion_trigger.is_some());
+        app.cursor = 0;
+        assert!(!app.accept_completion());
+
+        // 4. Non-steering backend blocks Steer while streaming and preserves input
+        app.backend = BackendKind::Agy;
+        app.is_streaming = true;
+        app.input = "keep my prompt".into();
+        app.cursor = app.input.len();
+        app.pending_actions.clear();
+        app.submit_composer();
+        assert!(app.pending_actions.is_empty());
+        assert_eq!(app.input, "keep my prompt");
+
+        // 5. Background ACP & post-tool replies must NOT be dropped in handle_rpc_event_for
+        app.backend = BackendKind::Agy;
+        app.is_streaming = false;
+        app.live_sessions.push(LiveSession {
+            key: "bg-agy".into(),
+            title: "BG".into(),
+            custom_title: false,
+            cwd: app.cwd.clone(),
+            worktree_path: None,
+            backend: BackendKind::Agy,
+            backend_session_id: None,
+            unified_id: "uid-bg".into(),
+            items: vec![ChatItem::User { text: "hi".into() }],
+            is_streaming: true,
+            unread_done: false,
+            pi_state: PiState::default(),
+            total_tokens: TokenUsage::default(),
+        });
+        app.handle_rpc_event_for("bg-agy", RpcEvent::TextDelta("Hello from ACP".into()));
+        app.handle_rpc_event_for(
+            "bg-agy",
+            RpcEvent::ToolStart {
+                tool_call_id: "t1".into(),
+                tool_name: "read".into(),
+                args: json!({"path": "a.rs"}),
+            },
+        );
+        app.handle_rpc_event_for(
+            "bg-agy",
+            RpcEvent::ToolEnd {
+                tool_call_id: "t1".into(),
+                tool_name: "read".into(),
+                output: "ok".into(),
+                is_error: false,
+                duration_ms: None,
+            },
+        );
+        app.handle_rpc_event_for("bg-agy", RpcEvent::TextDelta("Post-tool reply".into()));
+        app.handle_rpc_event_for("bg-agy", RpcEvent::AgentEnd);
+        let bg = app
+            .live_sessions
+            .iter()
+            .find(|s| s.key == "bg-agy")
+            .unwrap();
+        assert!(!bg.is_streaming);
+        assert!(bg.items.iter().any(|it| matches!(
+            it,
+            ChatItem::Assistant { text, streaming: false, .. } if text == "Post-tool reply"
+        )));
+
+        // 6. Chained/piped/unknown shell commands must trigger diff refresh
+        assert!(tool_may_edit_files(
+            "bash",
+            &json!({"command": "echo hi && rm -rf tmp"})
+        ));
+        assert!(tool_may_edit_files(
+            "bash",
+            &json!({"command": "cat a | tee b"})
+        ));
+        assert!(tool_may_edit_files(
+            "bash",
+            &json!({"command": "find . -delete"})
+        ));
+        assert!(tool_may_edit_files(
+            "bash",
+            &json!({"command": "git branch -D feat"})
+        ));
+        assert!(tool_may_edit_files("bash", &json!({})));
+        assert!(!tool_may_edit_files(
+            "bash",
+            &json!({"command": "git status | head -n 5"})
+        ));
+        assert!(!tool_may_edit_files(
+            "bash",
+            &json!({"command": "git branch -a"})
+        ));
+
+        // 7. Wide Unicode drag-selection text matches display columns
+        let lines = vec![(2u16, 5u16, "⚡Hello".to_string())];
+        // `⚡` occupies cols 0..2 (screen x=2..4); `H` is at x=4
+        assert_eq!(App::chat_selection_text(&lines, (4, 5), (8, 5)), "Hello");
+        // Drag ending left of line_x=2 selects nothing
+        assert_eq!(App::chat_selection_text(&lines, (0, 5), (1, 5)), "");
     }
 }

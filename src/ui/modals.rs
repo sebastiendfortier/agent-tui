@@ -90,7 +90,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     form.backend.permission_translation(form.permission_policy)
                 )
             };
-            let think_levels = form.thinking_levels(&backend_models);
+            let think_levels = form.thinking_levels(backend_models);
             let think_val = if think_levels.is_empty() {
                 format!("({})", form.backend.thinking_unavailable_note())
             } else {
@@ -570,6 +570,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         ActiveModal::ModelPicker { selected } => {
             let models = app.models_for_backend(app.backend).to_vec();
             let popup = centered_rect(area, 68, (models.len() as u16 + 5).clamp(8, 22));
+            app.hits.modal_rect = popup;
             frame.render_widget(Clear, popup);
 
             let block = Block::default()
@@ -658,12 +659,21 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
         }
 
         ActiveModal::CommandPalette { query, selected } => {
-            let popup = centered_rect(area, 68, 20);
+            let popup = centered_rect(area, 72, 22);
+            app.hits.modal_rect = popup;
             frame.render_widget(Clear, popup);
 
+            let q = query.to_lowercase();
+            let filtered: Vec<_> = app
+                .palette_entries()
+                .into_iter()
+                .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+                .collect();
+
+            let title = format!(" Command Palette ({}) ", filtered.len());
             let block = Block::default()
                 .title(Span::styled(
-                    " Command Palette ",
+                    title,
                     Style::default()
                         .fg(Theme::accent())
                         .add_modifier(Modifier::BOLD),
@@ -675,12 +685,6 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
-
-            let q = query.to_lowercase();
-            let filtered: Vec<_> = App::palette_entries_for_backend(app.backend)
-                .into_iter()
-                .filter(|(_, label, _)| q.is_empty() || label.to_lowercase().contains(&q))
-                .collect();
 
             let mut lines = vec![
                 Line::from(vec![
@@ -704,14 +708,35 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 )),
             ];
 
-            for (i, (_, label, key)) in filtered.iter().enumerate() {
-                let is_sel = i == *selected;
+            let list_h = inner.height.saturating_sub(2) as usize;
+            let sel_clamped = (*selected).min(filtered.len().saturating_sub(1));
+            let scroll = if filtered.len() > list_h && list_h > 0 {
+                sel_clamped
+                    .saturating_sub(list_h.saturating_sub(1))
+                    .min(filtered.len().saturating_sub(list_h))
+            } else {
+                0
+            };
+
+            for (row_offset, (i, (_, label, key))) in filtered
+                .iter()
+                .enumerate()
+                .skip(scroll)
+                .take(list_h)
+                .enumerate()
+            {
+                app.hits
+                    .palette_rows
+                    .push((inner.y + 2 + row_offset as u16, i));
+                let is_sel = i == sel_clamped;
                 let bg = if is_sel {
                     Theme::selection_bg()
                 } else {
                     Theme::card_bg()
                 };
-                let pad = (inner.width as usize).saturating_sub(label.len() + key.len() + 4);
+                let label_w = unicode_width::UnicodeWidthStr::width(*label);
+                let key_w = unicode_width::UnicodeWidthStr::width(*key);
+                let pad = (inner.width as usize).saturating_sub(label_w + key_w + 4);
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("  {label}"),
@@ -741,6 +766,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
         ActiveModal::Customizations { tab, selected } => {
             let popup = centered_rect(area, 74, 20);
+            app.hits.modal_rect = popup;
             frame.render_widget(Clear, popup);
 
             let block = Block::default()
@@ -1439,6 +1465,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
 
         ActiveModal::Help => {
             let popup = centered_rect(area, 70, 24);
+            app.hits.modal_rect = popup;
             frame.render_widget(Clear, popup);
 
             let block = Block::default()
