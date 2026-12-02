@@ -3768,11 +3768,18 @@ for raw in sys.stdin:
         .unwrap();
         let mut resumed_sid = None;
         let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline2 && resumed_sid.is_none() {
+        while tokio::time::Instant::now() < deadline2 {
             if let Ok(Some((_, RpcEvent::BackendSessionId(sid)))) =
-                tokio::time::timeout(std::time::Duration::from_millis(150), rx2.recv()).await
+                tokio::time::timeout(std::time::Duration::from_millis(50), rx2.recv()).await
             {
                 resumed_sid = Some(sid);
+            }
+            if resumed_sid.is_some()
+                && std::fs::read_to_string(&log_path)
+                    .map(|s| s.contains("\"value\":\"build\""))
+                    .unwrap_or(false)
+            {
+                break;
             }
         }
         handle2.shutdown().await;
