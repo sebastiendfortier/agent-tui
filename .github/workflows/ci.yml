@@ -16,8 +16,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.91.1
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -26,19 +26,31 @@ jobs:
       - run: cargo test --locked
 
   prune-old-runs:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test]
     runs-on: ubuntu-latest
     permissions:
       actions: write
     steps:
-      - name: Keep only the last 2 CI runs
+      - name: Keep only the last 2 runs per workflow and prune old artifacts/caches
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          ids=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs?per_page=50" \
-            --jq '.workflow_runs | sort_by(.created_at) | reverse | .[2:] | .[].id')
-          for id in $ids; do
-            gh api -X DELETE "repos/${REPO}/actions/runs/${id}" || true
+          for wf in ci.yml release.yml; do
+            ids=$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?per_page=50" \
+              --jq '.workflow_runs | sort_by(.created_at) | reverse | .[2:] | .[].id' || true)
+            for id in $ids; do
+              gh api -X DELETE "repos/${REPO}/actions/runs/${id}" || true
+            done
+          done
+          art_ids=$(gh api "repos/${REPO}/actions/artifacts?per_page=50" \
+            --jq '.artifacts | .[].id' || true)
+          for id in $art_ids; do
+            gh api -X DELETE "repos/${REPO}/actions/artifacts/${id}" || true
+          done
+          cache_ids=$(gh api "repos/${REPO}/actions/caches?per_page=50" \
+            --jq '.actions_caches | sort_by(.last_accessed_at) | reverse | .[2:] | .[].id' || true)
+          for id in $cache_ids; do
+            gh api -X DELETE "repos/${REPO}/actions/caches/${id}" || true
           done
