@@ -3468,7 +3468,7 @@ impl App {
                     })
                     .collect();
                 // Rank prefix matches ahead of substring matches, preserving original order otherwise.
-                matches.sort_by(|a, b| b.0.cmp(&a.0));
+                matches.sort_by_key(|a| std::cmp::Reverse(a.0));
                 self.completion_items = matches
                     .into_iter()
                     .map(|(_, name, desc)| (name, desc))
