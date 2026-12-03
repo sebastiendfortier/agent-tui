@@ -89,6 +89,33 @@ pub fn default_model_from_env() -> String {
         .unwrap_or_default()
 }
 
+pub fn default_pi_extra_args_from_env() -> String {
+    std::env::var("AGENT_TUI_PI_EXTRA_ARGS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Split a whitespace-separated pi extra-args string into CLI tokens,
+/// expanding a leading `~` / `~/` per token to the home dir.
+pub fn parse_pi_extra_args(raw: &str) -> Vec<String> {
+    raw.split_whitespace()
+        .map(|token| {
+            if token == "~" {
+                dirs::home_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("~"))
+                    .to_string_lossy()
+                    .to_string()
+            } else if let Some(rest) = token.strip_prefix("~/") {
+                let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("~"));
+                home.join(rest).to_string_lossy().to_string()
+            } else {
+                token.to_string()
+            }
+        })
+        .collect()
+}
+
 pub fn default_backend_from_env() -> Option<BackendKind> {
     std::env::var("AGENT_TUI_DEFAULT_BACKEND")
         .ok()
@@ -111,6 +138,8 @@ pub struct AppConfig {
     pub permission_policy: PermissionPolicy,
     /// Send desktop notification via OSC 9 when an agent finishes a turn.
     pub notify_on_complete: bool,
+    /// Extra CLI args appended when spawning the pi backend (whitespace-separated, `~` expanded).
+    pub pi_extra_args: String,
     /// Explicitly added workspaces shown in the left sidebar (Antigravity-style clean list).
     pub pinned_workspaces: Vec<PathBuf>,
     /// Archived conversation keys (session IDs or file paths) hidden from the sidebar.
@@ -132,6 +161,7 @@ impl Default for AppConfig {
             auto_worktree: false,
             permission_policy: PermissionPolicy::FullAuto,
             notify_on_complete: true,
+            pi_extra_args: default_pi_extra_args_from_env(),
             pinned_workspaces: Vec::new(),
             archived_sessions: Vec::new(),
             custom_titles: BTreeMap::new(),
@@ -343,6 +373,69 @@ pub fn scan_customizations(cwd: &Path) -> CustomizationsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Removes the named env var on drop so parallel tests don't leak env state.
+    struct EnvGuard(&'static str);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    fn env_guard(name: &'static str) -> EnvGuard {
+        EnvGuard(name)
+    }
+
+    #[test]
+    fn parse_pi_extra_args_splits_and_expands_tilde() {
+        assert_eq!(parse_pi_extra_args(""), Vec::<String>::new());
+        assert_eq!(parse_pi_extra_args("   "), Vec::<String>::new());
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            parse_pi_extra_args("-e ~/ss/superpowers"),
+            vec![
+                "-e".to_string(),
+                home.join("ss/superpowers").to_string_lossy().to_string()
+            ]
+        );
+        // bare tilde token
+        assert_eq!(
+            parse_pi_extra_args("~"),
+            vec![home.to_string_lossy().to_string()]
+        );
+        // mid-string ~ untouched; pure whitespace split, no flag inspection
+        assert_eq!(
+            parse_pi_extra_args("--dir a~b x y"),
+            vec![
+                "--dir".to_string(),
+                "a~b".to_string(),
+                "x".to_string(),
+                "y".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn pi_extra_args_env_fallback_and_roundtrip() {
+        let _g = env_guard("AGENT_TUI_PI_EXTRA_ARGS");
+        std::env::remove_var("AGENT_TUI_PI_EXTRA_ARGS");
+        assert_eq!(default_pi_extra_args_from_env(), "");
+
+        // legacy config without the field loads as empty (no env set)
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"default_backend":"pi","default_model":"example/qwen-coder"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.pi_extra_args, "");
+
+        std::env::set_var("AGENT_TUI_PI_EXTRA_ARGS", "-e ~/x");
+        assert_eq!(default_pi_extra_args_from_env(), "-e ~/x");
+
+        let mut cfg = AppConfig::default();
+        cfg.pi_extra_args = "-e ~/ss/superpowers".into();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.pi_extra_args, cfg.pi_extra_args);
+    }
 
     #[test]
     fn default_config_is_portable_and_roundtrips() {
