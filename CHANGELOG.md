@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [Unreleased] - 2026-12-03
+
+### Added
+- **Pi extra startup args**: New `pi_extra_args` config field (editable in `F6` → Settings → "Pi extra args (pi backend)") appends whitespace-separated, `~`-expanded flags after the built-in `--mode rpc` / `--session` / `--model` / `--thinking` args on every pi spawn. `AGENT_TUI_PI_EXTRA_ARGS` env var is honored when the config field is empty. Pi backend only; existing args and other backends are untouched.
+
 ## [0.1.16] - 2026-12-02
 
 ### Added

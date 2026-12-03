@@ -1209,9 +1209,8 @@ impl App {
 
     /// Commit an editable settings row (keyed by field name) to config.
     pub fn set_config_text(&mut self, field: &str, value: String) {
-        match field {
-            "pi_extra_args" => self.config.pi_extra_args = value,
-            _ => {}
+        if field == "pi_extra_args" {
+            self.config.pi_extra_args = value;
         }
     }
 
