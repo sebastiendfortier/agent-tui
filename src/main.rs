@@ -2218,9 +2218,6 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             _ => {}
         },
         ActiveModal::EditConfigText { field, input } => match key.code {
-            KeyCode::Esc => {
-                app.modal = ActiveModal::None;
-            }
             KeyCode::Backspace => {
                 input.pop();
             }
