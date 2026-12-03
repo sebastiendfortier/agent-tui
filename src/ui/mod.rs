@@ -592,6 +592,25 @@ mod tests {
         assert!(perm_screen.contains("Tool Permission Request"));
         assert!(perm_screen.contains("cargo test"));
 
+        // EditConfigText modal (settings text editor)
+        app.config.pi_extra_args = "-e ~/ss/superpowers".into();
+        app.modal = ActiveModal::EditConfigText {
+            field: "pi_extra_args".into(),
+            input: "-e ~/ss/superpowers".into(),
+        };
+        let ect_screen = render_to_string(&mut app, 120, 34);
+        assert!(ect_screen.contains("pi_extra_args"));
+        assert!(ect_screen.contains("-e ~/ss/superpowers"));
+
+        // Settings tab row 8 (Pi extra args) renders with its value
+        app.modal = ActiveModal::Customizations {
+            tab: CustomTab::Settings,
+            selected: 8,
+        };
+        let st8_screen = render_to_string(&mut app, 120, 34);
+        assert!(st8_screen.contains("Pi extra args"));
+        assert!(st8_screen.contains("-e ~/ss/superpowers"));
+
         // Worktree badge & Turbo permission badge in top bar (permission badge shown for capable backends, hidden for Pi)
         app.modal = ActiveModal::None;
         app.git.branch = Some("agent/s2".into());

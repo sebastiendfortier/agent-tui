@@ -858,6 +858,14 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                             "Desktop Notify on Finish (OSC 9)",
                             on_off(app.config.notify_on_complete).to_string(),
                         ),
+                        (
+                            "Pi extra args (pi backend)",
+                            if app.config.pi_extra_args.trim().is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                app.config.pi_extra_args.clone()
+                            },
+                        ),
                     ];
                     rows.iter()
                         .enumerate()
@@ -1446,6 +1454,46 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("  Title: ", Style::default().fg(Theme::muted())),
+                    Span::styled(
+                        truncate_chars(input, inner.width.saturating_sub(12) as usize),
+                        Style::default()
+                            .fg(Theme::text())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("▏", Style::default().fg(Theme::accent())),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  [Enter] Save   [Ctrl+U] Clear   [Esc] Cancel",
+                    Style::default().fg(Theme::muted()),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+
+        ActiveModal::EditConfigText { field, input } => {
+            let popup = centered_rect(area, 60, 8);
+            app.hits.modal_rect = popup;
+            frame.render_widget(Clear, popup);
+
+            let block = Block::default()
+                .title(Span::styled(
+                    format!(" Edit: {field} (↵ Save · Esc Cancel) "),
+                    Style::default()
+                        .fg(Theme::accent())
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Theme::border_active()))
+                .style(Style::default().bg(Theme::card_bg()));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let lines = vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  Value: ", Style::default().fg(Theme::muted())),
                     Span::styled(
                         truncate_chars(input, inner.width.saturating_sub(12) as usize),
                         Style::default()

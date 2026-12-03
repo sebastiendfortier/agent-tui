@@ -361,6 +361,10 @@ pub enum ActiveModal {
         target: ConversationTarget,
         input: String,
     },
+    EditConfigText {
+        field: String,
+        input: String,
+    },
     Checkpoints {
         selected: usize,
     },
@@ -1201,6 +1205,14 @@ impl App {
     /// Extra pi CLI args to spawn with (config, else AGENT_TUI_PI_EXTRA_ARGS), parsed & tilde-expanded.
     pub fn pi_extra_args(&self) -> Vec<String> {
         crate::config::resolve_pi_extra_args(&self.config.pi_extra_args)
+    }
+
+    /// Commit an editable settings row (keyed by field name) to config.
+    pub fn set_config_text(&mut self, field: &str, value: String) {
+        match field {
+            "pi_extra_args" => self.config.pi_extra_args = value,
+            _ => {}
+        }
     }
 
     pub fn archive_conversation(&mut self, target: ConversationTarget) {

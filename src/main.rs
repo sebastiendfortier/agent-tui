@@ -1940,7 +1940,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     CustomTab::Rules => app.customizations.rules.len(),
                     CustomTab::Mcp => app.customizations.mcp_servers.len(),
                     CustomTab::Extensions => app.customizations.extensions.len(),
-                    CustomTab::Settings => 8,
+                    CustomTab::Settings => 9,
                 };
                 if len > 0 {
                     *selected = (*selected + 1) % len;
@@ -1951,7 +1951,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     CustomTab::Rules => app.customizations.rules.len(),
                     CustomTab::Mcp => app.customizations.mcp_servers.len(),
                     CustomTab::Extensions => app.customizations.extensions.len(),
-                    CustomTab::Settings => 8,
+                    CustomTab::Settings => 9,
                 };
                 if len > 0 {
                     *selected = if *selected == 0 {
@@ -1995,6 +1995,12 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                             }
                             7 => {
                                 app.config.notify_on_complete = !app.config.notify_on_complete;
+                            }
+                            8 => {
+                                app.modal = ActiveModal::EditConfigText {
+                                    field: "pi_extra_args".to_string(),
+                                    input: app.config.pi_extra_args.clone(),
+                                };
                             }
                             _ => {}
                         }
@@ -2208,6 +2214,28 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 let new_title = input.clone();
                 app.modal = ActiveModal::None;
                 app.rename_conversation(t, &new_title);
+            }
+            _ => {}
+        },
+        ActiveModal::EditConfigText { field, input } => match key.code {
+            KeyCode::Esc => {
+                app.modal = ActiveModal::None;
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.clear();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.push(c);
+            }
+            KeyCode::Enter => {
+                let (field, value) = (field.clone(), input.clone());
+                app.set_config_text(&field, value.clone());
+                app.config.save();
+                app.modal = ActiveModal::None;
+                app.toast(format!("Saved: {field} = {value}"));
             }
             _ => {}
         },
@@ -2519,8 +2547,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                         return;
                     }
                 }
-                if matches!(app.modal, ActiveModal::RenameConversation { .. })
-                    && contains(app.hits.modal_rect, x, y)
+                if matches!(
+                    app.modal,
+                    ActiveModal::RenameConversation { .. } | ActiveModal::EditConfigText { .. }
+                ) && contains(app.hits.modal_rect, x, y)
                 {
                     return;
                 }
