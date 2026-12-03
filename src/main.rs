@@ -121,6 +121,7 @@ async fn main() -> Result<()> {
 
     let (event_tx, mut rpc_rx) = mpsc::unbounded_channel::<(String, RpcEvent)>();
     let initial_key = "s1".to_string();
+    let pi_extra = config::resolve_pi_extra_args(&cfg.pi_extra_args);
 
     let (initial_handle, bin_path) = AgentHandle::spawn(
         initial_backend,
@@ -133,6 +134,7 @@ async fn main() -> Result<()> {
         initial_policy,
         initial_key.clone(),
         event_tx.clone(),
+        &pi_extra,
     )
     .await?;
 
@@ -252,6 +254,7 @@ async fn main() -> Result<()> {
                     let caps = app.backend.capabilities();
                     let clamped_policy = caps.clamp_permission(app.permission_policy);
                     let clamped_mode = caps.clamp_mode(app.agent_mode);
+                    let pi_extra = app.pi_extra_args();
                     match AgentHandle::spawn(
                         app.backend,
                         None,
@@ -263,6 +266,7 @@ async fn main() -> Result<()> {
                         clamped_policy,
                         new_key.clone(),
                         event_tx.clone(),
+                        &pi_extra,
                     )
                     .await
                     {
@@ -348,6 +352,7 @@ async fn main() -> Result<()> {
                     } else {
                         None
                     };
+                    let pi_extra = app.pi_extra_args();
 
                     match AgentHandle::spawn(
                         target_backend,
@@ -360,6 +365,7 @@ async fn main() -> Result<()> {
                         clamped_policy,
                         new_key.clone(),
                         event_tx.clone(),
+                        &pi_extra,
                     )
                     .await
                     {
@@ -503,6 +509,7 @@ async fn main() -> Result<()> {
                         clamped_policy,
                         new_key.clone(),
                         event_tx.clone(),
+                        &pi_extra,
                     )
                     .await
                     {
@@ -571,6 +578,7 @@ async fn main() -> Result<()> {
                     };
                     let policy = caps.clamp_permission(app.permission_policy);
                     let mode = caps.clamp_mode(app.agent_mode);
+                    let pi_extra = app.pi_extra_args();
                     let old_key = app.active_session_key.clone();
                     let new_key = app.alloc_session_key();
                     match AgentHandle::spawn(
@@ -584,6 +592,7 @@ async fn main() -> Result<()> {
                         policy,
                         new_key.clone(),
                         event_tx.clone(),
+                        &pi_extra,
                     )
                     .await
                     {

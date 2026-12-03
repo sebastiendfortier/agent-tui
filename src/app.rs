@@ -1198,6 +1198,11 @@ impl App {
         self.modal = ActiveModal::RenameConversation { target, input };
     }
 
+    /// Extra pi CLI args to spawn with (config, else AGENT_TUI_PI_EXTRA_ARGS), parsed & tilde-expanded.
+    pub fn pi_extra_args(&self) -> Vec<String> {
+        crate::config::resolve_pi_extra_args(&self.config.pi_extra_args)
+    }
+
     pub fn archive_conversation(&mut self, target: ConversationTarget) {
         match target {
             ConversationTarget::Live { live_idx } => {

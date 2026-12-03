@@ -116,6 +116,17 @@ pub fn parse_pi_extra_args(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Resolve the pi extra args to spawn with: config value when non-empty,
+/// else the `AGENT_TUI_PI_EXTRA_ARGS` env fallback; parsed and tilde-expanded.
+pub fn resolve_pi_extra_args(config_value: &str) -> Vec<String> {
+    let raw = if config_value.trim().is_empty() {
+        default_pi_extra_args_from_env()
+    } else {
+        config_value.to_string()
+    };
+    parse_pi_extra_args(&raw)
+}
+
 pub fn default_backend_from_env() -> Option<BackendKind> {
     std::env::var("AGENT_TUI_DEFAULT_BACKEND")
         .ok()
@@ -430,8 +441,24 @@ mod tests {
         std::env::set_var("AGENT_TUI_PI_EXTRA_ARGS", "-e ~/x");
         assert_eq!(default_pi_extra_args_from_env(), "-e ~/x");
 
-        let mut cfg = AppConfig::default();
-        cfg.pi_extra_args = "-e ~/ss/superpowers".into();
+        // resolve: empty config falls back to env; non-empty config wins over env
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            resolve_pi_extra_args(""),
+            vec![
+                "-e".to_string(),
+                home.join("x").to_string_lossy().to_string()
+            ]
+        );
+        assert_eq!(
+            resolve_pi_extra_args("--flag a"),
+            vec!["--flag".to_string(), "a".to_string()]
+        );
+
+        let cfg = AppConfig {
+            pi_extra_args: "-e ~/ss/superpowers".into(),
+            ..AppConfig::default()
+        };
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.pi_extra_args, cfg.pi_extra_args);

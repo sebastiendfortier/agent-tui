@@ -219,6 +219,7 @@ impl PiClient {
         session: Option<&str>,
         model: Option<&str>,
         thinking: Option<&str>,
+        pi_extra_args: &[String],
     ) -> Result<(Self, mpsc::UnboundedReceiver<RpcEvent>)> {
         let mut cmd = Command::new(&pi_bin);
         cmd.arg("--mode").arg("rpc");
@@ -230,6 +231,9 @@ impl PiClient {
         }
         if let Some(t) = thinking.map(str::trim).filter(|t| !t.is_empty()) {
             cmd.arg("--thinking").arg(t);
+        }
+        for extra in pi_extra_args {
+            cmd.arg(extra);
         }
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())

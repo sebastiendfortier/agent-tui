@@ -1201,6 +1201,7 @@ impl AgentHandle {
         permission_policy: PermissionPolicy,
         session_key: String,
         event_tx: mpsc::UnboundedSender<(String, RpcEvent)>,
+        pi_extra_args: &[String],
     ) -> Result<(Self, PathBuf)> {
         let bin = find_backend_binary(kind, explicit_bin)?;
         let clamped_policy = kind.capabilities().clamp_permission(permission_policy);
@@ -1208,7 +1209,8 @@ impl AgentHandle {
         match kind {
             BackendKind::Pi => {
                 let (client, mut rx) =
-                    PiClient::spawn(bin.clone(), cwd, session, model, thinking).await?;
+                    PiClient::spawn(bin.clone(), cwd, session, model, thinking, pi_extra_args)
+                        .await?;
                 let _ = client.get_state().await;
                 let _ = client.get_available_models().await;
                 let _ = client.get_commands().await;
@@ -3690,6 +3692,7 @@ for raw in sys.stdin:
                     PermissionPolicy::FullAuto,
                     "s1".into(),
                     tx.clone(),
+                    &[],
                 )
                 .await
                 {
@@ -3763,6 +3766,7 @@ for raw in sys.stdin:
             PermissionPolicy::FullAuto,
             "s2".into(),
             tx2,
+            &[],
         )
         .await
         .unwrap();
@@ -3830,6 +3834,7 @@ print(json.dumps({"type":"text","session_id":"cur-123","text":prompt}), flush=Tr
             PermissionPolicy::FullAuto,
             "s1".into(),
             tx,
+            &[],
         )
         .await
         .unwrap();
