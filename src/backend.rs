@@ -299,13 +299,16 @@ impl BackendKind {
     }
 
     /// Thinking levels the active model actually accepts.
-    /// Qwen on iHub/SG rejects Pi's `minimal` and expects `off`, `low`, `medium`, or `high`.
+    /// Qwen3.8 on iHub/SG rejects Pi's `minimal` and expects `off`, `low`, `medium`, or `high`.
+    /// Qwen4 supports `off`, `low`, `high`, `xhigh` on Pi and `default`, `low`, `high` on OpenCode.
     pub fn thinking_levels_for(self, model_id: &str) -> &'static [&'static str] {
         const PI_QWEN: &[&str] = &["off", "low", "medium", "high"];
+        const PI_QWEN4: &[&str] = &["off", "low", "high", "xhigh"];
         const OPENCODE_EFFORT: &[&str] = &["default", "low", "medium", "high"];
+        const OPENCODE_QWEN4_EFFORT: &[&str] = &["default", "low", "high"];
         const AGY: &[&str] = &["low", "medium", "high", "xhigh"];
+        let id = model_id.to_ascii_lowercase();
         if self == Self::Agy {
-            let id = model_id.to_ascii_lowercase();
             // iHub Qwen and North Mini do not advertise `thought_level`.
             if id.contains("qwen") || id.contains("north-mini") {
                 return &[];
@@ -313,10 +316,18 @@ impl BackendKind {
             return AGY;
         }
         if self == Self::OpenCode {
+            if id.contains("qwen4") {
+                return OPENCODE_QWEN4_EFFORT;
+            }
             return OPENCODE_EFFORT;
         }
-        if model_id.to_ascii_lowercase().contains("qwen") && self == Self::Pi {
-            return PI_QWEN;
+        if self == Self::Pi {
+            if id.contains("qwen4") {
+                return PI_QWEN4;
+            }
+            if id.contains("qwen") {
+                return PI_QWEN;
+            }
         }
         self.capabilities().thinking_levels
     }
@@ -698,7 +709,14 @@ fn configured_opencode_model_ids(bin: &Path) -> HashSet<String> {
 /// Qwen on OpenCode takes effort as a model variant (`id#low`), not only the on/off flag.
 fn opencode_model_with_effort(model_id: &str, thinking: Option<&str>) -> String {
     let base = model_id.split('#').next().unwrap_or(model_id);
-    let qwen = base.to_ascii_lowercase().contains("qwen");
+    let lower = base.to_ascii_lowercase();
+    if lower.contains("qwen4") {
+        return match thinking {
+            Some(level @ ("low" | "high")) => format!("{base}#{level}"),
+            _ => base.to_string(),
+        };
+    }
+    let qwen = lower.contains("qwen");
     match thinking {
         Some(level @ ("low" | "medium" | "high")) if qwen => format!("{base}#{level}"),
         _ => base.to_string(),
@@ -3532,6 +3550,42 @@ mod tests {
         assert!(BackendKind::Agy
             .thinking_levels_for("ihub/qwen3.8-27b")
             .is_empty());
+        assert_eq!(
+            BackendKind::Pi.thinking_levels_for("qwen4-35b-a3b"),
+            &["off", "low", "high", "xhigh"][..]
+        );
+        assert_eq!(
+            BackendKind::OpenCode.thinking_levels_for("ihub/qwen4-35b-a3b"),
+            &["default", "low", "high"][..]
+        );
+        assert!(BackendKind::Agy
+            .thinking_levels_for("qwen4-35b-a3b")
+            .is_empty());
+
+        let qwen4_med = build_stream_cli_args_with_options(
+            BackendKind::OpenCode,
+            PermissionPolicy::Ask,
+            AgentMode::Agent,
+            Some("medium"),
+            Some("ihub/qwen4-35b-a3b"),
+            None,
+            "hi",
+        )
+        .unwrap();
+        assert!(qwen4_med.iter().any(|a| a == "ihub/qwen4-35b-a3b"));
+        assert!(!qwen4_med.iter().any(|a| a == "ihub/qwen4-35b-a3b#medium"));
+
+        let qwen4_high = build_stream_cli_args_with_options(
+            BackendKind::OpenCode,
+            PermissionPolicy::Ask,
+            AgentMode::Agent,
+            Some("high"),
+            Some("ihub/qwen4-35b-a3b"),
+            None,
+            "hi",
+        )
+        .unwrap();
+        assert!(qwen4_high.iter().any(|a| a == "ihub/qwen4-35b-a3b#high"));
 
         let agy_msg = json!({
             "result": {

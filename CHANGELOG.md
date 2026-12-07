@@ -2,10 +2,14 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
-## [Unreleased] - 2026-12-03
+## [0.1.17] - 2026-12-07
 
 ### Added
 - **Pi extra startup args**: New `pi_extra_args` config field (editable in `F6` → Settings → "Pi extra args (pi backend)") appends whitespace-separated, `~`-expanded flags after the built-in `--mode rpc` / `--session` / `--model` / `--thinking` args on every pi spawn. `AGENT_TUI_PI_EXTRA_ARGS` env var is honored when the config field is empty. Pi backend only; existing args and other backends are untouched.
+- **Qwen4 thinking-level support**: Pi offers `off`, `low`, `high`, and `xhigh` for `qwen4` models; OpenCode offers `default`, `low`, and `high` (avoiding unsupported `#medium` / `#xhigh` top-level effort variants).
+
+### Fixed
+- **Modal paste & partial hunk staging**: Bracketed paste now inserts into active text-input modals, git subprocesses detach stdio cleanly, and hunk staging maps correctly on partially staged files.
 
 ## [0.1.16] - 2026-12-02
 

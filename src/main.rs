@@ -24,7 +24,8 @@ use backend::{
 use clap::Parser;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -121,7 +122,7 @@ async fn main() -> Result<()> {
 
     let (event_tx, mut rpc_rx) = mpsc::unbounded_channel::<(String, RpcEvent)>();
     let initial_key = "s1".to_string();
-    let pi_extra = config::resolve_pi_extra_args(&cfg.pi_extra_args);
+    let initial_pi_extra = config::resolve_pi_extra_args(&cfg.pi_extra_args);
 
     let (initial_handle, bin_path) = AgentHandle::spawn(
         initial_backend,
@@ -134,7 +135,7 @@ async fn main() -> Result<()> {
         initial_policy,
         initial_key.clone(),
         event_tx.clone(),
-        &pi_extra,
+        &initial_pi_extra,
     )
     .await?;
 
@@ -498,6 +499,7 @@ async fn main() -> Result<()> {
                     let caps = target_backend.capabilities();
                     let clamped_policy = caps.clamp_permission(app.permission_policy);
                     let clamped_mode = caps.clamp_mode(app.agent_mode);
+                    let pi_extra = app.pi_extra_args();
                     match AgentHandle::spawn(
                         target_backend,
                         None,
@@ -831,6 +833,47 @@ async fn main() -> Result<()> {
                                 app.focus = FocusPane::Composer;
                                 app.insert_str(&text);
                             }
+                        } else {
+                            let clean: String =
+                                text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                            if !clean.is_empty() {
+                                match &mut app.modal {
+                                    ActiveModal::EditConfigText { ref mut input, .. }
+                                    | ActiveModal::RenameConversation { ref mut input, .. }
+                                    | ActiveModal::DiffComment { ref mut input, .. } => {
+                                        input.push_str(&clean);
+                                    }
+                                    ActiveModal::GitCommit {
+                                        ref mut message, ..
+                                    } => {
+                                        message.push_str(&clean);
+                                    }
+                                    ActiveModal::CommandPalette {
+                                        ref mut query,
+                                        ref mut selected,
+                                    } => {
+                                        query.push_str(&clean);
+                                        *selected = 0;
+                                    }
+                                    ActiveModal::Automations {
+                                        ref mut input,
+                                        adding,
+                                        ..
+                                    } if *adding => {
+                                        input.push_str(&clean);
+                                    }
+                                    ActiveModal::NewAgent(ref mut form) if form.field == 1 => {
+                                        form.folder.push_str(&clean);
+                                        let p = external::expand_tilde(&form.folder);
+                                        if p.is_dir() {
+                                            form.branches = external::list_git_branches(&p);
+                                            form.branch_idx = 0;
+                                            form.use_worktree = !form.branches.is_empty();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     Event::Resize(_, _) => {}
@@ -849,6 +892,9 @@ async fn main() -> Result<()> {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
+    if key.kind == KeyEventKind::Release {
+        return;
+    }
     // Global quit (always available even inside embedded terminal)
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
         app.should_quit = true;
@@ -1597,7 +1643,10 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 request_id: request_id.clone(),
                 option_id: None,
             });
+            app.modal = ActiveModal::None;
             app.toast("Denied tool permission");
+            app.open_next_pending_permission_for_active();
+            return;
         }
         app.modal = ActiveModal::None;
         return;
@@ -2088,6 +2137,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     option_id: Some(opt),
                 });
                 app.toast("Allowed tool call");
+                app.open_next_pending_permission_for_active();
             }
             KeyCode::Char('A') => {
                 let req = request_id.clone();
@@ -2098,6 +2148,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     request_id: req,
                     option_id: Some(opt),
                 });
+                app.open_next_pending_permission_for_active();
             }
             KeyCode::Char('d') | KeyCode::Char('n') => {
                 let req = request_id.clone();
@@ -2107,6 +2158,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     option_id: None,
                 });
                 app.toast("Denied tool permission");
+                app.open_next_pending_permission_for_active();
             }
             _ => {}
         },
@@ -2546,7 +2598,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                 }
                 if matches!(
                     app.modal,
-                    ActiveModal::RenameConversation { .. } | ActiveModal::EditConfigText { .. }
+                    ActiveModal::RenameConversation { .. }
+                        | ActiveModal::EditConfigText { .. }
+                        | ActiveModal::Customizations { .. }
+                        | ActiveModal::DiffComment { .. }
+                        | ActiveModal::GitCommit { .. }
+                        | ActiveModal::ConfirmDiscard { .. }
                 ) && contains(app.hits.modal_rect, x, y)
                 {
                     return;

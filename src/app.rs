@@ -1777,31 +1777,49 @@ impl App {
         self.sync_active_backend_capabilities();
         self.refresh_git_and_files();
         self.focus = FocusPane::Composer;
-        if let Some(pos) = self
-            .pending_permissions
-            .iter()
-            .position(|p| p.session_key == self.active_session_key)
-        {
-            let perm = self.pending_permissions.remove(pos);
-            let banner = format!(
-                "Approval needed in {} [{}]",
-                perm.session_title,
-                perm.backend.badge()
-            );
-            self.modal = ActiveModal::PermissionPrompt {
-                request_id: perm.request_id,
-                tool_name: perm.tool_name,
-                detail: perm.detail,
-                allow_option_id: perm.allow_option_id,
-            };
-            self.toast(banner);
-        } else {
+        if !self.open_next_pending_permission_for_active() {
             self.toast(format!(
                 "Switched to {} [{}]",
                 cloned.title,
                 cloned.backend.badge()
             ));
         }
+    }
+
+    /// Pop and display the next queued permission request for the active session, if any.
+    pub fn open_next_pending_permission_for_active(&mut self) -> bool {
+        let Some(pos) = self
+            .pending_permissions
+            .iter()
+            .position(|p| p.session_key == self.active_session_key)
+        else {
+            return false;
+        };
+        let perm = self.pending_permissions.remove(pos);
+        let still_waiting = self
+            .pending_permissions
+            .iter()
+            .any(|p| p.session_key == self.active_session_key);
+        if let Some(ls) = self
+            .live_sessions
+            .iter_mut()
+            .find(|s| s.key == self.active_session_key)
+        {
+            ls.waiting_permission = still_waiting;
+        }
+        let banner = format!(
+            "Approval needed in {} [{}]",
+            perm.session_title,
+            perm.backend.badge()
+        );
+        self.modal = ActiveModal::PermissionPrompt {
+            request_id: perm.request_id,
+            tool_name: perm.tool_name,
+            detail: perm.detail,
+            allow_option_id: perm.allow_option_id,
+        };
+        self.toast(banner);
+        true
     }
 
     /// Count background sessions waiting on tool permission or having unread completed output.
@@ -2527,12 +2545,42 @@ impl App {
                 detail,
                 allow_option_id,
             } => {
-                self.modal = ActiveModal::PermissionPrompt {
-                    request_id,
-                    tool_name,
-                    detail,
-                    allow_option_id,
-                };
+                if matches!(self.modal, ActiveModal::PermissionPrompt { .. }) {
+                    let dup = self.pending_permissions.iter().any(|p| {
+                        p.session_key == self.active_session_key && p.request_id == request_id
+                    });
+                    if !dup {
+                        let session_title = self
+                            .live_sessions
+                            .iter()
+                            .find(|s| s.key == self.active_session_key)
+                            .map(|s| s.title.clone())
+                            .unwrap_or_else(|| "Current Session".to_string());
+                        if let Some(ls) = self
+                            .live_sessions
+                            .iter_mut()
+                            .find(|s| s.key == self.active_session_key)
+                        {
+                            ls.waiting_permission = true;
+                        }
+                        self.pending_permissions.push(QueuedPermission {
+                            session_key: self.active_session_key.clone(),
+                            session_title,
+                            backend: self.backend,
+                            request_id,
+                            tool_name,
+                            detail,
+                            allow_option_id,
+                        });
+                    }
+                } else {
+                    self.modal = ActiveModal::PermissionPrompt {
+                        request_id,
+                        tool_name,
+                        detail,
+                        allow_option_id,
+                    };
+                }
             }
             RpcEvent::TurnStart => {}
             RpcEvent::TurnEnd => {
@@ -2692,12 +2740,18 @@ impl App {
             RpcEvent::ProcessExited(code) => {
                 self.is_streaming = false;
                 Self::finalize_streaming_items(&mut self.items);
+                self.pending_permissions
+                    .retain(|p| p.session_key != self.active_session_key);
+                if matches!(self.modal, ActiveModal::PermissionPrompt { .. }) {
+                    self.modal = ActiveModal::None;
+                }
                 if let Some(ls) = self
                     .live_sessions
                     .iter_mut()
                     .find(|s| s.key == self.active_session_key)
                 {
                     ls.is_streaming = false;
+                    ls.waiting_permission = false;
                 }
                 self.items.push(ChatItem::System {
                     text: format!("{} exited ({code:?})", self.backend.label()),
@@ -3172,7 +3226,17 @@ impl App {
         }
         self.items.truncate(cp.item_idx.min(self.items.len()));
         self.checkpoints.truncate(idx);
+        if self.is_streaming {
+            self.pending_actions.push(PendingAction::Abort);
+        }
         self.is_streaming = false;
+        if let Some(ls) = self
+            .live_sessions
+            .iter_mut()
+            .find(|s| s.key == self.active_session_key)
+        {
+            ls.is_streaming = false;
+        }
         self.turn_may_edit = false;
         self.chat_select = None;
         self.chat_auto_scroll = true;
@@ -3244,7 +3308,15 @@ impl App {
             self.toast(format!("No unstaged hunks in {}", f.path));
             return;
         }
-        let idx = self.selected_diff_hunk.min(hunks.len() - 1);
+        let Some(idx) = crate::git::select_unstaged_hunk_index(
+            &f.diff_lines,
+            self.selected_diff_hunk,
+            &hunks,
+            f.staged,
+        ) else {
+            self.toast(format!("Selected hunk in {} is already staged", f.path));
+            return;
+        };
         match crate::git::apply_hunk_patch(&self.cwd, &hunks[idx].patch, true, false) {
             Ok(()) => {
                 self.refresh_git_and_files();
@@ -3269,7 +3341,15 @@ impl App {
             self.toast(format!("No unstaged hunks in {}", f.path));
             return;
         }
-        let idx = self.selected_diff_hunk.min(hunks.len() - 1);
+        let Some(idx) = crate::git::select_unstaged_hunk_index(
+            &f.diff_lines,
+            self.selected_diff_hunk,
+            &hunks,
+            f.staged,
+        ) else {
+            self.toast(format!("Selected hunk in {} is already staged", f.path));
+            return;
+        };
         match crate::git::apply_hunk_patch(&self.cwd, &hunks[idx].patch, false, true) {
             Ok(()) => {
                 self.refresh_git_and_files();
@@ -5625,5 +5705,85 @@ mod tests {
                 ..
             } if tool_name == "bash" && allow_option_id == "allow_once"
         ));
+    }
+
+    #[test]
+    fn rewind_to_checkpoint_aborts_streaming_and_truncates() {
+        let mut app = test_app();
+        app.items.push(ChatItem::User {
+            text: "first".into(),
+        });
+        app.checkpoints.push(TurnCheckpoint {
+            id: 1,
+            item_idx: 0,
+            prompt_preview: "first".into(),
+            tree_oid: None,
+            timestamp: "12:00:00".into(),
+        });
+        app.items.push(ChatItem::Assistant {
+            thinking: String::new(),
+            thinking_expanded: false,
+            text: "streaming...".into(),
+            streaming: true,
+        });
+        app.is_streaming = true;
+        app.pending_actions.clear();
+
+        app.rewind_to_checkpoint(0);
+
+        assert!(!app.is_streaming);
+        assert!(app.items.is_empty());
+        assert!(app.checkpoints.is_empty());
+        assert!(app
+            .pending_actions
+            .iter()
+            .any(|a| matches!(a, PendingAction::Abort)));
+    }
+
+    #[test]
+    fn concurrent_active_permission_requests_queue_and_clear_on_exit() {
+        let mut app = test_app();
+        app.active_session_key = "s1".into();
+
+        app.handle_rpc_event(RpcEvent::PermissionRequest {
+            request_id: json!(1),
+            tool_name: "bash".into(),
+            detail: "ls".into(),
+            allow_option_id: "allow".into(),
+        });
+        // Second concurrent permission request must queue instead of overwriting the open prompt
+        app.handle_rpc_event(RpcEvent::PermissionRequest {
+            request_id: json!(2),
+            tool_name: "edit".into(),
+            detail: "src/main.rs".into(),
+            allow_option_id: "allow".into(),
+        });
+
+        assert!(matches!(
+            app.modal,
+            ActiveModal::PermissionPrompt { ref tool_name, .. } if tool_name == "bash"
+        ));
+        assert_eq!(app.pending_permissions.len(), 1);
+
+        // Answering first prompt allows opening the queued second prompt
+        app.modal = ActiveModal::None;
+        assert!(app.open_next_pending_permission_for_active());
+        assert!(matches!(
+            app.modal,
+            ActiveModal::PermissionPrompt { ref tool_name, .. } if tool_name == "edit"
+        ));
+        assert!(app.pending_permissions.is_empty());
+
+        // Queue another and verify ProcessExited clears both open prompt and active queue
+        app.handle_rpc_event(RpcEvent::PermissionRequest {
+            request_id: json!(3),
+            tool_name: "write".into(),
+            detail: "out.txt".into(),
+            allow_option_id: "allow".into(),
+        });
+        assert_eq!(app.pending_permissions.len(), 1);
+        app.handle_rpc_event(RpcEvent::ProcessExited(Some(1)));
+        assert_eq!(app.modal, ActiveModal::None);
+        assert!(app.pending_permissions.is_empty());
     }
 }

@@ -478,8 +478,9 @@ pub fn checkout_git_branch(dir: &Path, branch: &str) -> Result<()> {
     let status = Command::new("git")
         .args(["checkout", branch])
         .current_dir(dir)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .status()?;
     if !status.success() {
         anyhow::bail!("git checkout {branch} failed (uncommitted changes?)");

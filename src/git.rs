@@ -139,6 +139,9 @@ fn git_branch_exists(repo_root: &Path, branch: &str) -> bool {
             &format!("refs/heads/{branch}"),
         ])
         .current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -301,6 +304,9 @@ fn git_has_head(root: &Path) -> bool {
     Command::new("git")
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
         .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -424,6 +430,63 @@ pub fn parse_unified_hunks(raw_diff: &str) -> Vec<DiffHunk> {
     }
     flush_hunk(&file_header, &mut cur_header, &mut cur_body, &mut hunks);
     hunks
+}
+
+/// Parse `+start[,count]` from a unified diff `@@ -old +new @@` hunk header.
+fn parse_hunk_new_range(header: &str) -> Option<(usize, usize)> {
+    let plus_part = header.split_whitespace().find(|t| t.starts_with('+'))?;
+    let spec = plus_part.trim_start_matches('+');
+    if let Some((s, c)) = spec.split_once(',') {
+        let start = s.parse::<usize>().ok()?;
+        let count = c.parse::<usize>().ok()?;
+        Some((start, count))
+    } else {
+        let start = spec.parse::<usize>().ok()?;
+        Some((start, 1))
+    }
+}
+
+/// Map the UI's `selected_hunk` (from `git diff HEAD` / `diff_lines`) to an index in
+/// `unstaged_hunks` (`git diff -- <path>`). When `file_has_staged` is true, returns `None`
+/// if the selected hunk is already staged rather than indexing a different unstaged hunk.
+pub fn select_unstaged_hunk_index(
+    diff_lines: &[String],
+    selected_hunk: usize,
+    unstaged_hunks: &[DiffHunk],
+    file_has_staged: bool,
+) -> Option<usize> {
+    if unstaged_hunks.is_empty() {
+        return None;
+    }
+    if !file_has_staged {
+        return Some(selected_hunk.min(unstaged_hunks.len() - 1));
+    }
+    let headers: Vec<&str> = diff_lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("@@"))
+        .collect();
+    let sel_hdr = headers.get(selected_hunk.min(headers.len().saturating_sub(1)))?;
+    let (sel_start, sel_count) = parse_hunk_new_range(sel_hdr)?;
+
+    // 1. Exact (start, count) match
+    if let Some(pos) = unstaged_hunks
+        .iter()
+        .position(|h| parse_hunk_new_range(&h.header) == Some((sel_start, sel_count)))
+    {
+        return Some(pos);
+    }
+
+    // 2. Overlapping working-tree range [start, start + count.max(1))
+    let sel_end = sel_start.saturating_add(sel_count.max(1));
+    unstaged_hunks.iter().position(|h| {
+        if let Some((hs, hc)) = parse_hunk_new_range(&h.header) {
+            let he = hs.saturating_add(hc.max(1));
+            hs < sel_end && sel_start < he
+        } else {
+            false
+        }
+    })
 }
 
 /// Read unstaged hunks for `path` (`git diff -- <path>`).
@@ -1200,5 +1263,45 @@ mod tests {
         assert!(final_content.contains("line 28\n"));
 
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn select_unstaged_hunk_index_handles_partially_staged_files() {
+        let diff_lines = vec![
+            "@@ -1,3 +1,3 @@".to_string(),
+            "-a".to_string(),
+            "+a1".to_string(),
+            "@@ -10,3 +10,3 @@".to_string(),
+            "-b".to_string(),
+            "+b1".to_string(),
+            "@@ -20,3 +20,3 @@".to_string(),
+            "-c".to_string(),
+            "+c1".to_string(),
+        ];
+        let unstaged = vec![
+            DiffHunk {
+                header: "@@ -1,3 +1,3 @@".into(),
+                patch: String::new(),
+            },
+            DiffHunk {
+                header: "@@ -20,3 +20,3 @@".into(),
+                patch: String::new(),
+            },
+        ];
+
+        assert_eq!(
+            select_unstaged_hunk_index(&diff_lines, 0, &unstaged, true),
+            Some(0)
+        );
+        // Hunk 1 (line 10) is already staged: must return None, not Some(1)!
+        assert_eq!(
+            select_unstaged_hunk_index(&diff_lines, 1, &unstaged, true),
+            None
+        );
+        // Hunk 2 (line 20) maps to unstaged[1]
+        assert_eq!(
+            select_unstaged_hunk_index(&diff_lines, 2, &unstaged, true),
+            Some(1)
+        );
     }
 }
