@@ -835,7 +835,7 @@ pub fn collect_git_snapshot(cwd: &Path) -> GitSnapshot {
         let unstaged = is_unmerged || y_ch != ' ' || xy == "??";
         let code = xy.trim().to_string();
 
-        let diff_text = if code == "??" {
+        let raw_diff = if code == "??" {
             // Untracked file: bounded read so large logs/binaries never OOM.
             let full = root.join(&path);
             let mut buf = Vec::new();
@@ -861,28 +861,24 @@ pub fn collect_git_snapshot(cwd: &Path) -> GitSnapshot {
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default();
-            if out.is_empty() {
-                let staged_out = Command::new("git")
+            let chosen = if out.is_empty() {
+                Command::new("git")
                     .args(["diff", "--cached", "--", &path])
                     .current_dir(&root)
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
                     .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                    .unwrap_or_default();
-                staged_out
-                    .lines()
-                    .take(200)
-                    .map(|s| s.to_string())
-                    .collect()
+                    .unwrap_or_default()
             } else {
-                out.lines().take(200).map(|s| s.to_string()).collect()
-            }
+                out
+            };
+            chosen.lines().map(|s| s.to_string()).collect()
         };
 
         let mut added = 0usize;
         let mut removed = 0usize;
-        for dl in &diff_text {
+        for dl in &raw_diff {
             if dl.starts_with('+') && !dl.starts_with("+++") {
                 added += 1;
             } else if dl.starts_with('-') && !dl.starts_with("---") {
@@ -891,6 +887,7 @@ pub fn collect_git_snapshot(cwd: &Path) -> GitSnapshot {
         }
         total_added += added;
         total_removed += removed;
+        let diff_text: Vec<String> = raw_diff.into_iter().take(4000).collect();
 
         files.push(DiffFile {
             path,
@@ -1303,5 +1300,37 @@ mod tests {
             select_unstaged_hunk_index(&diff_lines, 2, &unstaged, true),
             Some(1)
         );
+    }
+
+    #[test]
+    fn collect_git_snapshot_counts_and_keeps_hunks_past_200_lines() {
+        let (sandbox, repo) = temp_repo("large-diff", true);
+        let initial: String = (1..=260).map(|i| format!("line {i}\n")).collect();
+        fs::write(repo.join("big.txt"), &initial).unwrap();
+        stage_file(&repo, "big.txt").unwrap();
+        git_commit(&repo, "add big.txt").unwrap();
+
+        let modified: String = (1..=260)
+            .map(|i| {
+                if i == 250 {
+                    "line 250 modified\n".to_string()
+                } else {
+                    format!("line {i} changed\n")
+                }
+            })
+            .collect();
+        fs::write(repo.join("big.txt"), &modified).unwrap();
+
+        let snap = collect_git_snapshot(&repo);
+        let big = snap.files.iter().find(|f| f.path == "big.txt").unwrap();
+        assert_eq!(big.added, 260);
+        assert_eq!(big.removed, 260);
+        assert!(big.diff_lines.len() > 200);
+        assert!(big
+            .diff_lines
+            .iter()
+            .any(|l| l.contains("line 250 modified")));
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

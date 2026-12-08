@@ -25,11 +25,12 @@ variables:
     if [ -n "${CI_ENV_INIT:-}" ] && [ -f "${CI_ENV_INIT}" ]; then
       source "${CI_ENV_INIT}" 2>/dev/null || true
     fi
-    for d in "${CI_CARGO_BIN:-}" "${CI_MUSL_BIN:-}" "${HOME}/.cargo/bin"; do
+    for d in "${CI_CARGO_BIN:-}" "${CI_MUSL_BIN:-}" "/fs/ssm/eccc/cmd/cmds/apps/cargo/master/latest/bin" "${HOME}/.cargo/bin"; do
       if [ -n "${d}" ] && [ -d "${d}" ]; then
         export PATH="${d}:${PATH}"
       fi
     done
+    command -v cargo >/dev/null || { echo "cargo not found on PATH; set CI_CARGO_BIN" >&2; exit 1; }
     if [ -n "${TMPDIR:-}" ] && [ ! -d "${TMPDIR}" ]; then
       export TMPDIR="/tmp"
     fi

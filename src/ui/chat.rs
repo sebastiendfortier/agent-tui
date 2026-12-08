@@ -168,7 +168,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                 expanded,
                 ..
             } => {
-                let (icon, summary) = summarize_tool(name, args);
+                let (icon, summary_raw) = summarize_tool(name, args);
+                let safe_name = crate::markdown::sanitize_terminal_text(name);
+                let summary = crate::markdown::sanitize_terminal_text(&summary_raw);
                 let (status_sym, status_color) = if *running {
                     (spinner_char(app.tick), Theme::amber())
                 } else if *is_error {
@@ -184,14 +186,14 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled("╭ ", Style::default().fg(Theme::border())),
                     Span::styled(format!("{status_sym} "), Style::default().fg(status_color)),
                     Span::styled(
-                        format!("{icon} {name} "),
+                        format!("{icon} {safe_name} "),
                         Style::default()
                             .fg(Theme::accent_cyan())
                             .bg(Theme::card_bg())
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        truncate_chars(&summary, content_w.saturating_sub(name.len() + 18)),
+                        truncate_chars(&summary, content_w.saturating_sub(safe_name.len() + 18)),
                         Style::default().fg(Theme::text_soft()),
                     ),
                     Span::styled(dur, Style::default().fg(Theme::dim())),
@@ -212,7 +214,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                                 ChangeTag::Insert => ("+ ", Theme::green(), Theme::diff_add_bg()),
                                 ChangeTag::Equal => ("  ", Theme::muted(), Theme::code_bg()),
                             };
-                            let text_line = change.to_string().trim_end_matches('\n').to_string();
+                            let text_line = crate::markdown::sanitize_terminal_text(
+                                change.to_string().trim_end_matches('\n'),
+                            );
                             lines.push(Line::from(vec![
                                 Span::styled("│ ", Style::default().fg(Theme::border())),
                                 Span::styled(
@@ -234,10 +238,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                         .take(40)
                         .collect();
                     for ol in clean_lines {
+                        let clean_ol = crate::markdown::sanitize_terminal_text(ol);
                         lines.push(Line::from(vec![
                             Span::styled("│ ", Style::default().fg(Theme::border())),
                             Span::styled(
-                                truncate_chars(ol, content_w.saturating_sub(4)),
+                                truncate_chars(&clean_ol, content_w.saturating_sub(4)),
                                 Style::default()
                                     .fg(if *is_error {
                                         Theme::red()

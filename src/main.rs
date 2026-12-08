@@ -140,7 +140,35 @@ async fn main() -> Result<()> {
     .await?;
 
     let mut clients: HashMap<String, AgentHandle> = HashMap::new();
-    clients.insert(initial_key, initial_handle);
+    clients.insert(initial_key.clone(), initial_handle);
+
+    // Track Pi spawns that specified `--model` so a startup crash (e.g. retired model)
+    // automatically retries once without `--model` instead of trapping the user.
+    let mut pi_startup_model: HashMap<String, (PathBuf, Option<String>, Option<String>, String)> =
+        HashMap::new();
+    if initial_backend == BackendKind::Pi {
+        if let Some(ref m) = initial_model {
+            if !m.trim().is_empty() {
+                pi_startup_model.insert(
+                    initial_key,
+                    (
+                        cwd.clone(),
+                        cli.session.clone(),
+                        cli.thinking.clone(),
+                        m.clone(),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Build App state (git/file/preview scans) BEFORE enabling raw mode & mouse capture
+    // so slow startup probes don't queue stray terminal/mouse escape bytes before EventStream starts.
+    let mut app = App::new(cwd, bin_path.display().to_string());
+    app.backend = initial_backend;
+    app.permission_policy = initial_policy;
+    app.agent_mode = initial_mode;
+    app.sync_active_backend_capabilities();
 
     // Install panic hook to always restore terminal cleanly
     let orig_hook = std::panic::take_hook();
@@ -161,11 +189,10 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut app = App::new(cwd, bin_path.display().to_string());
-    app.backend = initial_backend;
-    app.permission_policy = initial_policy;
-    app.agent_mode = initial_mode;
-    app.sync_active_backend_capabilities();
+    // Drain any pre-existing startup events (e.g. terminal replies or buffered mouse motion)
+    while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = crossterm::event::read();
+    }
 
     // Background model discovery for all installed non-Pi backends so switching CLI in
     // "+ New Conversation" or ModelPicker immediately shows each agent's real models.
@@ -208,6 +235,11 @@ async fn main() -> Result<()> {
                             app.toast(format!("Send failed: {e}"));
                             app.is_streaming = false;
                         }
+                    } else {
+                        app.is_streaming = false;
+                        app.toast(
+                            "No active agent process — switch backend or start a new session",
+                        );
                     }
                 }
                 PendingAction::Steer(msg) => {
@@ -215,6 +247,11 @@ async fn main() -> Result<()> {
                         if let Err(e) = client.steer(&msg).await {
                             app.toast(format!("Steer failed: {e}"));
                         }
+                    } else {
+                        app.is_streaming = false;
+                        app.toast(
+                            "No active agent process — switch backend or start a new session",
+                        );
                     }
                 }
                 PendingAction::Abort => {
@@ -279,6 +316,16 @@ async fn main() -> Result<()> {
                                 }
                             }
                             clients.insert(new_key.clone(), handle);
+                            if app.backend == BackendKind::Pi {
+                                if let Some(m) = default_model {
+                                    pi_startup_model.insert(
+                                        new_key.clone(),
+                                        (app.cwd.clone(), None, None, m.to_string()),
+                                    );
+                                }
+                            }
+                            app.recent_stderr.remove(&old_key);
+                            app.recent_stderr.remove(&new_key);
                             app.items.clear();
                             app.chat_scroll = 0;
                             app.chat_auto_scroll = true;
@@ -377,6 +424,23 @@ async fn main() -> Result<()> {
                                 }
                             }
                             clients.insert(new_key.clone(), new_handle);
+                            if target_backend == BackendKind::Pi {
+                                if let Some(ref m) = model_id {
+                                    if !m.trim().is_empty() {
+                                        pi_startup_model.insert(
+                                            new_key.clone(),
+                                            (
+                                                spawn_dir.clone(),
+                                                None,
+                                                thinking_arg.map(str::to_string),
+                                                m.clone(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            app.recent_stderr.remove(&old_key);
+                            app.recent_stderr.remove(&new_key);
                             app.active_unified_id = app.alloc_unified_id(&new_key);
                             app.active_backend_session_id = None;
                             app.backend_sessions.clear();
@@ -522,6 +586,23 @@ async fn main() -> Result<()> {
                                 }
                             }
                             clients.insert(new_key.clone(), new_handle);
+                            if target_backend == BackendKind::Pi {
+                                if let Some(ref m) = model_id {
+                                    if !m.trim().is_empty() {
+                                        pi_startup_model.insert(
+                                            new_key.clone(),
+                                            (
+                                                spawn_dir.clone(),
+                                                resume_arg.clone(),
+                                                None,
+                                                m.clone(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            app.recent_stderr.remove(&old_key);
+                            app.recent_stderr.remove(&new_key);
                             app.active_session_key = new_key;
                             app.backend = target_backend;
                             app.is_streaming = false;
@@ -534,9 +615,25 @@ async fn main() -> Result<()> {
                             app.permission_policy = clamped_policy;
                             app.agent_mode = clamped_mode;
                             app.pi_bin_label = new_bin.display().to_string();
+                            if let Some(mid) = model_id.as_deref() {
+                                if let Some(m) = app
+                                    .models_for_backend(target_backend)
+                                    .iter()
+                                    .find(|m| m.id == mid)
+                                    .cloned()
+                                {
+                                    app.pi_state.model = Some(m);
+                                }
+                            }
                             app.sync_active_backend_capabilities();
                         }
                         Err(e) => {
+                            app.active_session_key = new_key;
+                            app.is_streaming = false;
+                            app.items.push(app::ChatItem::System {
+                                text: format!("Could not resume {}: {e}", target_backend.label()),
+                                is_error: true,
+                            });
                             app.toast(format!("Resume {} failed: {e}", target_backend.label()));
                         }
                     }
@@ -612,6 +709,23 @@ async fn main() -> Result<()> {
                                 ls.is_streaming = false;
                             }
                             clients.insert(new_key.clone(), handle);
+                            if kind == BackendKind::Pi {
+                                if let Some(ref m) = model {
+                                    if !m.trim().is_empty() {
+                                        pi_startup_model.insert(
+                                            new_key.clone(),
+                                            (
+                                                app.cwd.clone(),
+                                                resume_sid.clone(),
+                                                thinking.clone(),
+                                                m.clone(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            app.recent_stderr.remove(&old_key);
+                            app.recent_stderr.remove(&new_key);
                             app.active_session_key = new_key;
                             app.backend = kind;
                             app.is_streaming = false;
@@ -620,6 +734,7 @@ async fn main() -> Result<()> {
                             app.active_session_path = None;
                             app.provisional_session_retired = false;
                             app.pi_bin_label = bin.display().to_string();
+                            let has_resume_sid = resume_sid.is_some();
                             app.active_backend_session_id = resume_sid;
                             app.permission_policy = policy;
                             app.agent_mode = mode;
@@ -633,20 +748,22 @@ async fn main() -> Result<()> {
                                 .iter()
                                 .filter(|it| !matches!(it, app::ChatItem::System { .. }))
                                 .count();
-                            if delta_count > 0 {
+                            if delta_count > 0 && (old_backend != kind || !has_resume_sid) {
                                 app.pending_handoff = Some(app::HandoffContext {
                                     from_backend: old_backend,
                                     from_item_idx: from_idx,
                                 });
-                                app.items.push(app::ChatItem::System {
-                                    text: format!(
-                                        "── Switched {} → {} (carrying over {} item(s) on next message) ──",
-                                        old_backend.badge(),
-                                        kind.badge(),
-                                        delta_count
-                                    ),
-                                    is_error: false,
-                                });
+                                if old_backend != kind {
+                                    app.items.push(app::ChatItem::System {
+                                        text: format!(
+                                            "── Switched {} → {} (carrying over {} item(s) on next message) ──",
+                                            old_backend.badge(),
+                                            kind.badge(),
+                                            delta_count
+                                        ),
+                                        is_error: false,
+                                    });
+                                }
                             }
                             app.toast(format!("Agent: {}", kind.label()));
                         }
@@ -654,6 +771,8 @@ async fn main() -> Result<()> {
                     }
                 }
                 PendingAction::ShutdownSession(key) => {
+                    pi_startup_model.remove(&key);
+                    app.recent_stderr.remove(&key);
                     if let Some(old) = clients.remove(&key) {
                         old.shutdown().await;
                     }
@@ -802,6 +921,58 @@ async fn main() -> Result<()> {
                 app.poll_scheduler();
             }
             Some((sk, ev)) = rpc_rx.recv() => {
+                match &ev {
+                    RpcEvent::State(_) | RpcEvent::Models(_) => {
+                        pi_startup_model.remove(&sk);
+                    }
+                    RpcEvent::ProcessExited(Some(code)) if *code != 0 => {
+                        if let Some((retry_cwd, retry_sess, retry_think, failed_model)) =
+                            pi_startup_model.remove(&sk)
+                        {
+                            app.recent_stderr.remove(&sk);
+                            let pi_extra = app.pi_extra_args();
+                            let clamped_policy =
+                                BackendKind::Pi.capabilities().clamp_permission(app.permission_policy);
+                            let clamped_mode =
+                                BackendKind::Pi.capabilities().clamp_mode(app.agent_mode);
+                            match AgentHandle::spawn(
+                                BackendKind::Pi,
+                                None,
+                                &retry_cwd,
+                                retry_sess.as_deref(),
+                                None,
+                                retry_think.as_deref(),
+                                clamped_mode,
+                                clamped_policy,
+                                sk.clone(),
+                                event_tx.clone(),
+                                &pi_extra,
+                            )
+                            .await
+                            {
+                                Ok((new_handle, _)) => {
+                                    clients.insert(sk, new_handle);
+                                    if app
+                                        .config
+                                        .default_model
+                                        .eq_ignore_ascii_case(&failed_model)
+                                    {
+                                        app.config.default_model.clear();
+                                        app.config.save();
+                                    }
+                                    app.toast(format!(
+                                        "pi rejected model '{failed_model}' — fell back to pi default"
+                                    ));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    app.toast(format!("pi fallback failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 app.handle_rpc_event_for(&sk, ev);
             }
             Some((kind, models)) = models_rx.recv() => {
@@ -834,8 +1005,11 @@ async fn main() -> Result<()> {
                                 app.insert_str(&text);
                             }
                         } else {
-                            let clean: String =
-                                text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                            let sanitized = crate::markdown::sanitize_terminal_text(&text);
+                            let clean: String = sanitized
+                                .chars()
+                                .filter(|&c| c != '\r' && c != '\n')
+                                .collect();
                             if !clean.is_empty() {
                                 match &mut app.modal {
                                     ActiveModal::EditConfigText { ref mut input, .. }
@@ -1203,7 +1377,15 @@ fn handle_composer_key(app: &mut App, key: KeyEvent) {
         KeyCode::PageDown => {
             app.chat_scroll = app.chat_scroll.saturating_add(10);
         }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char(c)
+            if !key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::HYPER
+                    | KeyModifiers::META,
+            ) && !c.is_control() =>
+        {
             app.insert_char(c);
         }
         _ => {}
@@ -1625,6 +1807,65 @@ fn confirm_folder_browser(app: &mut App) {
     }
 }
 
+fn activate_customization_selection(app: &mut App, cur_tab: CustomTab, idx: usize) {
+    match cur_tab {
+        CustomTab::Settings => {
+            match idx {
+                0 => {
+                    app.config.theme = app.config.theme.next();
+                    set_theme_preset(app.config.theme);
+                    app.toast(format!("Theme: {}", app.config.theme.label()));
+                }
+                1 => {
+                    app.config.show_sidebar = !app.config.show_sidebar;
+                    app.show_sidebar = app.config.show_sidebar;
+                }
+                2 => {
+                    app.config.show_inspector = !app.config.show_inspector;
+                    app.show_inspector = app.config.show_inspector;
+                }
+                3 => {
+                    app.config.auto_expand_thinking = !app.config.auto_expand_thinking;
+                }
+                4 => {
+                    app.config.auto_expand_tools = !app.config.auto_expand_tools;
+                }
+                5 => {
+                    app.config.permission_policy = app.config.permission_policy.next();
+                    app.set_permission_policy(app.config.permission_policy);
+                }
+                6 => {
+                    app.config.notify_on_complete = !app.config.notify_on_complete;
+                }
+                7 => {
+                    app.modal = ActiveModal::EditConfigText {
+                        field: "pi_extra_args".to_string(),
+                        input: app.config.pi_extra_args.clone(),
+                    };
+                }
+                _ => {}
+            }
+            app.config.save();
+        }
+        _ => {
+            let path = match cur_tab {
+                CustomTab::Rules => app.customizations.rules.get(idx),
+                CustomTab::Mcp => app.customizations.mcp_servers.get(idx),
+                CustomTab::Extensions => app.customizations.extensions.get(idx),
+                CustomTab::Settings => None,
+            }
+            .and_then(|it| it.path.clone());
+            if let Some(p) = path {
+                app.modal = ActiveModal::None;
+                app.pending_actions
+                    .push(PendingAction::RunExternal(ExternalTool::Editor(
+                        p.display().to_string(),
+                    )));
+            }
+        }
+    }
+}
+
 fn handle_modal_key(app: &mut App, key: KeyEvent) {
     if key.code == KeyCode::Esc {
         if let ActiveModal::Automations { ref mut adding, .. } = app.modal {
@@ -1716,22 +1957,23 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 }
                 // Field 3 (Worktree) is locked ON in git repos
                 4 => {
-                    let mlen = app
+                    let models = app
                         .models_by_backend
                         .get(&form.backend)
                         .filter(|v| !v.is_empty())
-                        .map(|v| v.len())
+                        .map(|v| v.as_slice())
                         .unwrap_or(if form.backend == app.backend {
-                            app.models.len()
+                            app.models.as_slice()
                         } else {
-                            0
+                            &[]
                         });
-                    if mlen > 0 {
+                    if !models.is_empty() {
                         form.model_idx = if form.model_idx == 0 {
-                            mlen - 1
+                            models.len() - 1
                         } else {
                             form.model_idx - 1
                         };
+                        form.clamp_thinking(models);
                     }
                 }
                 5 => {
@@ -1782,18 +2024,19 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 }
                 // Field 3 (Worktree) is locked ON in git repos
                 4 => {
-                    let mlen = app
+                    let models = app
                         .models_by_backend
                         .get(&form.backend)
                         .filter(|v| !v.is_empty())
-                        .map(|v| v.len())
+                        .map(|v| v.as_slice())
                         .unwrap_or(if form.backend == app.backend {
-                            app.models.len()
+                            app.models.as_slice()
                         } else {
-                            0
+                            &[]
                         });
-                    if mlen > 0 {
-                        form.model_idx = (form.model_idx + 1) % mlen;
+                    if !models.is_empty() {
+                        form.model_idx = (form.model_idx + 1) % models.len();
+                        form.clamp_thinking(models);
                     }
                 }
                 5 => {
@@ -1834,7 +2077,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 form.folder.clear();
             }
             KeyCode::Char(c)
-                if form.field == 1 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                if form.field == 1
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::HYPER
+                            | KeyModifiers::META,
+                    )
+                    && !c.is_control() =>
             {
                 form.folder.push(c);
                 let p = external::expand_tilde(&form.folder);
@@ -1893,9 +2144,13 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                 browser.reload(None);
             }
             KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                ) && !c.is_control() =>
             {
                 browser.filter.push(c);
                 browser.selected = 0;
@@ -1962,7 +2217,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     query.pop();
                     *selected = 0;
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::HYPER
+                            | KeyModifiers::META,
+                    ) && !c.is_control() =>
+                {
                     query.push(c);
                     *selected = 0;
                 }
@@ -1989,7 +2252,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     CustomTab::Rules => app.customizations.rules.len(),
                     CustomTab::Mcp => app.customizations.mcp_servers.len(),
                     CustomTab::Extensions => app.customizations.extensions.len(),
-                    CustomTab::Settings => 9,
+                    CustomTab::Settings => ui::modals::SETTINGS_ROW_COUNT,
                 };
                 if len > 0 {
                     *selected = (*selected + 1) % len;
@@ -2000,7 +2263,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     CustomTab::Rules => app.customizations.rules.len(),
                     CustomTab::Mcp => app.customizations.mcp_servers.len(),
                     CustomTab::Extensions => app.customizations.extensions.len(),
-                    CustomTab::Settings => 9,
+                    CustomTab::Settings => ui::modals::SETTINGS_ROW_COUNT,
                 };
                 if len > 0 {
                     *selected = if *selected == 0 {
@@ -2013,64 +2276,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('e') => {
                 let cur_tab = *tab;
                 let idx = *selected;
-                match cur_tab {
-                    CustomTab::Settings => {
-                        match idx {
-                            0 => {
-                                app.config.theme = app.config.theme.next();
-                                set_theme_preset(app.config.theme);
-                                app.toast(format!("Theme: {}", app.config.theme.label()));
-                            }
-                            1 => {
-                                app.config.show_sidebar = !app.config.show_sidebar;
-                                app.show_sidebar = app.config.show_sidebar;
-                            }
-                            2 => {
-                                app.config.show_inspector = !app.config.show_inspector;
-                                app.show_inspector = app.config.show_inspector;
-                            }
-                            3 => {
-                                app.config.auto_expand_thinking = !app.config.auto_expand_thinking;
-                            }
-                            4 => {
-                                app.config.auto_expand_tools = !app.config.auto_expand_tools;
-                            }
-                            5 => {
-                                app.config.auto_worktree = !app.config.auto_worktree;
-                            }
-                            6 => {
-                                app.config.permission_policy = app.config.permission_policy.next();
-                                app.set_permission_policy(app.config.permission_policy);
-                            }
-                            7 => {
-                                app.config.notify_on_complete = !app.config.notify_on_complete;
-                            }
-                            8 => {
-                                app.modal = ActiveModal::EditConfigText {
-                                    field: "pi_extra_args".to_string(),
-                                    input: app.config.pi_extra_args.clone(),
-                                };
-                            }
-                            _ => {}
-                        }
-                        app.config.save();
-                    }
-                    _ => {
-                        let path = match cur_tab {
-                            CustomTab::Rules => app.customizations.rules.get(idx),
-                            CustomTab::Mcp => app.customizations.mcp_servers.get(idx),
-                            CustomTab::Extensions => app.customizations.extensions.get(idx),
-                            CustomTab::Settings => None,
-                        }
-                        .and_then(|it| it.path.clone());
-                        if let Some(p) = path {
-                            app.modal = ActiveModal::None;
-                            app.pending_actions.push(PendingAction::RunExternal(
-                                ExternalTool::Editor(p.display().to_string()),
-                            ));
-                        }
-                    }
-                }
+                activate_customization_selection(app, cur_tab, idx);
             }
             _ => {}
         },
@@ -2085,7 +2291,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 input.clear();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                ) && !c.is_control() =>
+            {
                 input.push(c);
             }
             KeyCode::Enter => {
@@ -2103,7 +2317,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 message.clear();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                ) && !c.is_control() =>
+            {
                 message.push(c);
             }
             KeyCode::Enter => {
@@ -2175,7 +2397,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         input.clear();
                     }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char(c)
+                        if !key.modifiers.intersects(
+                            KeyModifiers::CONTROL
+                                | KeyModifiers::ALT
+                                | KeyModifiers::SUPER
+                                | KeyModifiers::HYPER
+                                | KeyModifiers::META,
+                        ) && !c.is_control() =>
+                    {
                         input.push(c);
                     }
                     KeyCode::Enter => {
@@ -2258,7 +2488,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 input.clear();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                ) && !c.is_control() =>
+            {
                 input.push(c);
             }
             KeyCode::Enter => {
@@ -2276,7 +2514,15 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 input.clear();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER
+                        | KeyModifiers::META,
+                ) && !c.is_control() =>
+            {
                 input.push(c);
             }
             KeyCode::Enter => {
@@ -2501,18 +2747,19 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                             }
                             // Field 3 (Worktree) is locked ON in git repos
                             4 => {
-                                let mlen = app
+                                let models = app
                                     .models_by_backend
                                     .get(&form.backend)
                                     .filter(|v| !v.is_empty())
-                                    .map(|v| v.len())
+                                    .map(|v| v.as_slice())
                                     .unwrap_or(if form.backend == app.backend {
-                                        app.models.len()
+                                        app.models.as_slice()
                                     } else {
-                                        0
+                                        &[]
                                     });
-                                if mlen > 0 {
-                                    form.model_idx = (form.model_idx + 1) % mlen;
+                                if !models.is_empty() {
+                                    form.model_idx = (form.model_idx + 1) % models.len();
+                                    form.clamp_thinking(models);
                                 }
                             }
                             5 => {
@@ -2596,11 +2843,37 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, term_w: u16, term_h: u16) {
                         return;
                     }
                 }
+                if let ActiveModal::Customizations {
+                    ref mut tab,
+                    ref mut selected,
+                } = app.modal
+                {
+                    if let Some(&(_, clicked_tab)) = app
+                        .hits
+                        .custom_tabs
+                        .iter()
+                        .find(|(r, _)| contains(*r, x, y))
+                    {
+                        *tab = clicked_tab;
+                        *selected = 0;
+                        return;
+                    }
+                    if let Some(&(_, row_idx)) =
+                        app.hits.custom_rows.iter().find(|(ry, _)| *ry == y)
+                    {
+                        let cur_tab = *tab;
+                        *selected = row_idx;
+                        activate_customization_selection(app, cur_tab, row_idx);
+                        return;
+                    }
+                    if contains(app.hits.modal_rect, x, y) {
+                        return;
+                    }
+                }
                 if matches!(
                     app.modal,
                     ActiveModal::RenameConversation { .. }
                         | ActiveModal::EditConfigText { .. }
-                        | ActiveModal::Customizations { .. }
                         | ActiveModal::DiffComment { .. }
                         | ActiveModal::GitCommit { .. }
                         | ActiveModal::ConfirmDiscard { .. }

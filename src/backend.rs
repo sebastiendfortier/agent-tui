@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -272,7 +272,7 @@ impl BackendKind {
                 modes: &[AgentMode::Agent, AgentMode::Plan],
                 thinking_levels: OPENCODE_THINKING,
                 supports_compact: false,
-                supports_steer: true,
+                supports_steer: false,
                 supports_session_rename: false,
                 supports_backend_commands: true,
                 worktree_always_on: true,
@@ -302,7 +302,7 @@ impl BackendKind {
     /// Qwen3.8 on iHub/SG rejects Pi's `minimal` and expects `off`, `low`, `medium`, or `high`.
     /// Qwen4 supports `off`, `low`, `high`, `xhigh` on Pi and `default`, `low`, `high` on OpenCode.
     pub fn thinking_levels_for(self, model_id: &str) -> &'static [&'static str] {
-        if let Some(levels) = lookup_thinking_levels(catalog_thinking_map(), self, model_id) {
+        if let Some(levels) = lookup_thinking_levels(&catalog_data().models, self, model_id) {
             return levels;
         }
         const PI_QWEN: &[&str] = &["off", "low", "medium", "high"];
@@ -345,8 +345,20 @@ impl BackendKind {
     }
 }
 
-const DEFAULT_IHUB_MODELS_DIR: &str =
-    "/fs/ssm/eccc/cmd/cmds/apps/ihub-models/latest/all/share/ihub-models";
+fn catalog_file_candidates(spec: &str) -> Vec<PathBuf> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let path = Path::new(trimmed);
+    if trimmed.to_ascii_lowercase().ends_with(".json") || path.is_file() {
+        return vec![path.to_path_buf()];
+    }
+    vec![
+        path.join("rendered/agent-tui-thinking.json"),
+        path.join("agent-tui-thinking.json"),
+    ]
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct CatalogThinkingRaw {
@@ -361,7 +373,11 @@ struct CatalogThinkingRaw {
 #[derive(Debug, Clone, Deserialize)]
 struct CatalogThinkingFile {
     #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
     models: HashMap<String, CatalogThinkingRaw>,
+    #[serde(default)]
+    retired: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +385,13 @@ struct CatalogThinkingSlices {
     pi: Option<&'static [&'static str]>,
     opencode: Option<&'static [&'static str]>,
     agy: Option<&'static [&'static str]>,
+}
+
+#[derive(Debug, Default)]
+struct CatalogData {
+    models: HashMap<String, CatalogThinkingSlices>,
+    retired: HashMap<String, String>,
+    default_model: Option<&'static str>,
 }
 
 fn leak_str_slice(items: Vec<String>) -> &'static [&'static str] {
@@ -379,11 +402,11 @@ fn leak_str_slice(items: Vec<String>) -> &'static [&'static str] {
     Box::leak(leaked_items.into_boxed_slice())
 }
 
-fn parse_catalog_thinking(raw: &str) -> Option<HashMap<String, CatalogThinkingSlices>> {
+fn parse_catalog_data(raw: &str) -> Option<CatalogData> {
     let parsed: CatalogThinkingFile = serde_json::from_str(raw).ok()?;
-    let mut map = HashMap::with_capacity(parsed.models.len());
+    let mut models = HashMap::with_capacity(parsed.models.len());
     for (k, v) in parsed.models {
-        map.insert(
+        models.insert(
             k.to_ascii_lowercase(),
             CatalogThinkingSlices {
                 pi: v.pi.map(leak_str_slice),
@@ -392,28 +415,114 @@ fn parse_catalog_thinking(raw: &str) -> Option<HashMap<String, CatalogThinkingSl
             },
         );
     }
-    Some(map)
+    let mut retired = HashMap::with_capacity(parsed.retired.len());
+    for (k, v) in parsed.retired {
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if !key.is_empty() && !val.is_empty() {
+            retired.insert(key, val);
+        }
+    }
+    let default_model = parsed
+        .default_model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| Box::leak(s.into_boxed_str()) as &'static str);
+    Some(CatalogData {
+        models,
+        retired,
+        default_model,
+    })
 }
 
-fn catalog_thinking_map() -> &'static HashMap<String, CatalogThinkingSlices> {
-    static CATALOG: OnceLock<HashMap<String, CatalogThinkingSlices>> = OnceLock::new();
+#[cfg(test)]
+fn parse_catalog_thinking(raw: &str) -> Option<HashMap<String, CatalogThinkingSlices>> {
+    parse_catalog_data(raw).map(|d| d.models)
+}
+
+fn catalog_data() -> &'static CatalogData {
+    static CATALOG: OnceLock<CatalogData> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let env_dir = std::env::var("CMDS_IHUB_MODELS_DIR").unwrap_or_default();
-        let trimmed = env_dir.trim();
-        if trimmed == "none" {
-            return HashMap::new();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for var in ["AGENT_TUI_MODELS_DIR", "CMDS_IHUB_MODELS_DIR"] {
+            if let Ok(val) = std::env::var(var) {
+                let trimmed = val.trim();
+                if trimmed.eq_ignore_ascii_case("none") {
+                    return CatalogData::default();
+                }
+                if !trimmed.is_empty() {
+                    candidates.extend(catalog_file_candidates(trimmed));
+                }
+            }
         }
-        let dir = if trimmed.is_empty() {
-            Path::new(DEFAULT_IHUB_MODELS_DIR)
-        } else {
-            Path::new(trimmed)
-        };
-        let path = dir.join("rendered/agent-tui-thinking.json");
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| parse_catalog_thinking(&s))
-            .unwrap_or_default()
+        if let Ok(root) = std::env::var("CMDS_IHUB_MODELS_ROOT") {
+            let trimmed = root.trim();
+            if !trimmed.is_empty() {
+                candidates.push(
+                    Path::new(trimmed).join("share/ihub-models/rendered/agent-tui-thinking.json"),
+                );
+            }
+        }
+        if let Some(default_spec) = option_env!("AGENT_TUI_DEFAULT_MODELS_DIR") {
+            candidates.extend(catalog_file_candidates(default_spec));
+        }
+        if let Some(cfg_dir) = dirs::config_dir() {
+            candidates.push(cfg_dir.join("agent-tui/models-catalog.json"));
+        }
+
+        for path in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(parsed) = parse_catalog_data(&raw) {
+                    return parsed;
+                }
+            }
+        }
+        CatalogData::default()
     })
+}
+
+fn resolve_retired_in(retired: &HashMap<String, String>, model_id: &str) -> Option<String> {
+    let original = model_id.trim();
+    if original.is_empty() || retired.is_empty() {
+        return None;
+    }
+    let mut current = original.to_string();
+    let mut remapped = false;
+    for _ in 0..8 {
+        let lower = current.to_ascii_lowercase();
+        let mut key = lower.as_str();
+        let next = loop {
+            if let Some(target) = retired.get(key) {
+                break Some(target);
+            }
+            if let Some(rest) = key.strip_prefix("ihub/") {
+                key = rest;
+            } else {
+                break None;
+            }
+        };
+        match next {
+            Some(target) if !target.eq_ignore_ascii_case(&current) => {
+                current = target.clone();
+                remapped = true;
+            }
+            _ => break,
+        }
+    }
+    if remapped {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+pub fn resolve_retired_model(model_id: &str) -> Option<String> {
+    resolve_retired_in(&catalog_data().retired, model_id)
+}
+
+#[allow(dead_code)]
+pub fn catalog_default_model() -> Option<&'static str> {
+    catalog_data().default_model
 }
 
 fn lookup_thinking_levels(
@@ -422,9 +531,17 @@ fn lookup_thinking_levels(
     model_id: &str,
 ) -> Option<&'static [&'static str]> {
     let id = model_id.to_ascii_lowercase();
-    let entry = catalog
-        .get(&id)
-        .or_else(|| id.strip_prefix("ihub/").and_then(|rest| catalog.get(rest)))?;
+    let mut cur = id.as_str();
+    let entry = loop {
+        if let Some(e) = catalog.get(cur) {
+            break Some(e);
+        }
+        if let Some(rest) = cur.strip_prefix("ihub/") {
+            cur = rest;
+        } else {
+            break None;
+        }
+    }?;
     match kind {
         BackendKind::Pi => entry.pi,
         BackendKind::OpenCode => entry.opencode,
@@ -1488,6 +1605,7 @@ pub struct AcpClient {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     next_id: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
     session_id: Arc<Mutex<Option<String>>>,
     session_watch: watch::Receiver<Option<Result<String, String>>>,
     active_prompt_id: Arc<Mutex<Option<u64>>>,
@@ -1536,6 +1654,7 @@ impl AcpClient {
         let stderr = child.stderr.take().context("capture acp stderr")?;
         let child_arc = Arc::new(Mutex::new(child));
         let next_id = Arc::new(AtomicU64::new(1));
+        let shutting_down = Arc::new(AtomicBool::new(false));
 
         let session_id = Arc::new(Mutex::new(None));
         let (session_watch_tx, session_watch) = watch::channel(None);
@@ -1585,6 +1704,7 @@ impl AcpClient {
         let reject_bg = Arc::clone(&pending_reject_opts);
         let tx_bg = event_tx.clone();
         let sk_bg = session_key.clone();
+        let shutdown_out = Arc::clone(&shutting_down);
 
         tokio::spawn(async move {
             let mut initial_model_pending = initial_model;
@@ -1593,6 +1713,8 @@ impl AcpClient {
             let mut resume_pending = resume_sid;
             let mut session_req_id: Option<u64> = None;
             let mut session_req_was_load = false;
+            let mut loaded_session_id: Option<String> = None;
+            let mut loading_session_in_flight = false;
 
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -1629,6 +1751,8 @@ impl AcpClient {
                     session_req_id = Some(rid);
                     if let Some(rsid) = resume_pending.take().filter(|_| supports_load) {
                         session_req_was_load = true;
+                        loaded_session_id = Some(rsid.clone());
+                        loading_session_in_flight = true;
                         let _ = write_acp_json(
                             &stdin_bg,
                             &json!({
@@ -1663,10 +1787,13 @@ impl AcpClient {
                 }
 
                 // 2. Handle `session/load` failure -> gracefully fall back to `session/new`
-                if resp_id.is_some() && resp_id == session_req_id {
+                let is_session_req_resp = resp_id.is_some() && resp_id == session_req_id;
+                if is_session_req_resp {
                     if let Some(err) = val.get("error") {
                         if session_req_was_load {
                             session_req_was_load = false;
+                            loading_session_in_flight = false;
+                            loaded_session_id = None;
                             let rid = next_id_bg.fetch_add(1, Ordering::Relaxed);
                             session_req_id = Some(rid);
                             let _ = write_acp_json(
@@ -1693,16 +1820,29 @@ impl AcpClient {
                             let _ = tx_bg.send((sk_bg.clone(), RpcEvent::Stderr(msg)));
                             continue;
                         }
+                    } else if session_req_was_load {
+                        loading_session_in_flight = false;
                     }
                 }
 
                 // 3. Capture sessionId from session/new or session/load response
-                if let Some(sid) = val
+                let captured_sid = val
                     .get("result")
                     .and_then(|r| r.get("sessionId"))
                     .and_then(|s| s.as_str())
                     .filter(|s| !s.is_empty())
-                {
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if is_session_req_resp && session_req_was_load && val.get("error").is_none()
+                        {
+                            loaded_session_id.clone()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(sid) = captured_sid {
+                    session_req_id = None;
+                    let sid = sid.as_str();
                     // Apply initial model, mode, and thinking sequentially BEFORE unblocking
                     // prompt() / external calls so there is zero race between set_model and thought_level.
                     if let Some(m) = initial_model_pending.take() {
@@ -1837,8 +1977,22 @@ impl AcpClient {
                     *prompt_id_bg.lock().await = None;
                 }
 
-                for ev in parse_acp_message(&val) {
-                    let _ = tx_bg.send((sk_bg.clone(), ev));
+                if val.get("method").is_some() || is_active_prompt {
+                    for ev in parse_acp_message(&val) {
+                        if loading_session_in_flight
+                            && matches!(
+                                ev,
+                                RpcEvent::ThinkingDelta(_)
+                                    | RpcEvent::TextDelta(_)
+                                    | RpcEvent::ToolStart { .. }
+                                    | RpcEvent::ToolUpdate { .. }
+                                    | RpcEvent::ToolEnd { .. }
+                            )
+                        {
+                            continue;
+                        }
+                        let _ = tx_bg.send((sk_bg.clone(), ev));
+                    }
                 }
             }
 
@@ -1849,19 +2003,22 @@ impl AcpClient {
                 .await
                 .ok()
                 .and_then(|s| s.code());
-            let _ = session_watch_tx.send(Some(Err(format!(
-                "{} ACP server exited ({code:?})",
-                kind.badge()
-            ))));
-            let _ = tx_bg.send((sk_bg, RpcEvent::ProcessExited(code)));
+            if !shutdown_out.load(Ordering::SeqCst) {
+                let _ = session_watch_tx.send(Some(Err(format!(
+                    "{} ACP server exited ({code:?})",
+                    kind.badge()
+                ))));
+                let _ = tx_bg.send((sk_bg, RpcEvent::ProcessExited(code)));
+            }
         });
 
         let tx_err = event_tx.clone();
         let sk_err = session_key.clone();
+        let shutdown_err = Arc::clone(&shutting_down);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if is_shell_env_noise(&line) {
+                if is_shell_env_noise(&line) || shutdown_err.load(Ordering::SeqCst) {
                     continue;
                 }
                 if !line.trim().is_empty() {
@@ -1919,6 +2076,7 @@ impl AcpClient {
             stdin,
             child: child_arc,
             next_id,
+            shutting_down,
             session_id,
             session_watch,
             active_prompt_id,
@@ -2099,6 +2257,7 @@ impl AcpClient {
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
     }
@@ -2207,6 +2366,15 @@ fn extract_acp_tool_output(upd: &Value) -> String {
             return parts.join("\n");
         }
     }
+    if let Some(v) = upd.pointer("/rawInput/output") {
+        if let Some(s) = v.as_str() {
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        } else if !v.is_null() {
+            return v.to_string();
+        }
+    }
     String::new()
 }
 
@@ -2241,6 +2409,8 @@ pub fn parse_acp_message(val: &Value) -> Vec<RpcEvent> {
                 "tool_call" => {
                     let id = upd
                         .get("toolCallId")
+                        .or_else(|| upd.get("id"))
+                        .or_else(|| upd.get("callId"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("tool")
                         .to_string();
@@ -2250,16 +2420,38 @@ pub fn parse_acp_message(val: &Value) -> Vec<RpcEvent> {
                         .and_then(|s| s.as_str())
                         .unwrap_or("tool")
                         .to_string();
-                    let args = upd.get("rawInput").cloned().unwrap_or(Value::Null);
+                    let raw_input = upd.get("rawInput");
+                    let args = raw_input
+                        .and_then(|ri| ri.get("input"))
+                        .cloned()
+                        .or_else(|| raw_input.cloned())
+                        .unwrap_or(Value::Null);
+                    let status = upd
+                        .get("status")
+                        .or_else(|| raw_input.and_then(|ri| ri.get("status")))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
                     out.push(RpcEvent::ToolStart {
-                        tool_call_id: id,
-                        tool_name: name,
+                        tool_call_id: id.clone(),
+                        tool_name: name.clone(),
                         args,
                     });
+                    if matches!(status, "completed" | "failed" | "cancelled") {
+                        let output = extract_acp_tool_output(upd);
+                        out.push(RpcEvent::ToolEnd {
+                            tool_call_id: id,
+                            tool_name: name,
+                            output,
+                            is_error: status == "failed" || status == "cancelled",
+                            duration_ms: None,
+                        });
+                    }
                 }
                 "tool_call_update" => {
                     let id = upd
                         .get("toolCallId")
+                        .or_else(|| upd.get("id"))
+                        .or_else(|| upd.get("callId"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("tool")
                         .to_string();
@@ -3900,7 +4092,21 @@ for raw in sys.stdin:
 
         // Verify cancel is sent as JSON-RPC notification (no "id")
         handle.abort().await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let cancel_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < cancel_deadline {
+            if std::fs::read_to_string(&log_path)
+                .map(|s| {
+                    s.contains("\"session/cancel\"")
+                        && s.contains("\"method\":\"session/set_model\"")
+                        && s.contains("\"configId\":\"mode\"")
+                        && s.contains("\"configId\":\"thought_level\"")
+                })
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         handle.shutdown().await;
 
         let logged = std::fs::read_to_string(&log_path).unwrap();
@@ -3923,23 +4129,35 @@ for raw in sys.stdin:
 
         // Verify session/load is sent when resuming a saved ACP session
         let (tx2, mut rx2) = mpsc::unbounded_channel();
-        let (handle2, _) = AgentHandle::spawn(
-            BackendKind::OpenCode,
-            Some(&fake_bin),
-            &dir,
-            Some("existing-oc-sid"),
-            None,
-            None,
-            AgentMode::Agent,
-            PermissionPolicy::FullAuto,
-            "s2".into(),
-            tx2,
-            &[],
-        )
-        .await
-        .unwrap();
+        let (handle2, _) = {
+            let mut attempt = 0;
+            loop {
+                match AgentHandle::spawn(
+                    BackendKind::OpenCode,
+                    Some(&fake_bin),
+                    &dir,
+                    Some("existing-oc-sid"),
+                    None,
+                    None,
+                    AgentMode::Agent,
+                    PermissionPolicy::FullAuto,
+                    "s2".into(),
+                    tx2.clone(),
+                    &[],
+                )
+                .await
+                {
+                    Ok(res) => break res,
+                    Err(e) if attempt < 10 && format!("{e:#}").contains("Text file busy") => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(e) => panic!("Failed to spawn fake ACP server for resume: {e:#}"),
+                }
+            }
+        };
         let mut resumed_sid = None;
-        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline2 {
             if let Ok(Some((_, RpcEvent::BackendSessionId(sid)))) =
                 tokio::time::timeout(std::time::Duration::from_millis(50), rx2.recv()).await
@@ -4049,6 +4267,223 @@ print(json.dumps({"type":"text","session_id":"cur-123","text":prompt}), flush=Tr
         assert!(saw_tool_start && saw_tool_end);
         assert!(text.contains("- fix bullet list prompt"));
         assert!(ended);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_remaps_retired_models_and_strips_double_ihub_prefix() {
+        let json = r#"{
+          "default_model": "qwen4-35b-a3b",
+          "models": {
+            "qwen4-35b-a3b": { "pi": ["off", "low", "high", "xhigh"], "opencode": ["default", "low", "high"] },
+            "ihub/north-mini-code-1.0": { "agy": [] }
+          },
+          "retired": {
+            "sg/qwen3.8-27b": "qwen4-35b-a3b",
+            "old/alias": "sg/qwen3.8-27b",
+            "cycle-a": "cycle-b",
+            "cycle-b": "cycle-a"
+          }
+        }"#;
+        let data = parse_catalog_data(json).expect("valid catalog json");
+        assert_eq!(data.default_model, Some("qwen4-35b-a3b"));
+        assert_eq!(
+            resolve_retired_in(&data.retired, "sg/qwen3.8-27b").as_deref(),
+            Some("qwen4-35b-a3b")
+        );
+        assert_eq!(
+            resolve_retired_in(&data.retired, "ihub/sg/qwen3.8-27b").as_deref(),
+            Some("qwen4-35b-a3b")
+        );
+        assert_eq!(
+            resolve_retired_in(&data.retired, "old/alias").as_deref(),
+            Some("qwen4-35b-a3b")
+        );
+        assert_eq!(resolve_retired_in(&data.retired, "qwen4-35b-a3b"), None);
+        // Loop guard terminates cleanly
+        let _ = resolve_retired_in(&data.retired, "cycle-a");
+
+        // Double `ihub/` prefix from OpenCode resolves to catalog entries
+        assert_eq!(
+            lookup_thinking_levels(
+                &data.models,
+                BackendKind::OpenCode,
+                "ihub/ihub/qwen4-35b-a3b"
+            ),
+            Some(&["default", "low", "high"][..])
+        );
+        assert_eq!(
+            lookup_thinking_levels(
+                &data.models,
+                BackendKind::Agy,
+                "ihub/ihub/north-mini-code-1.0"
+            ),
+            Some(&[][..])
+        );
+        assert!(!BackendKind::OpenCode.capabilities().supports_steer);
+    }
+
+    #[test]
+    fn catalog_file_candidates_supports_file_and_dir_paths() {
+        assert!(catalog_file_candidates("   ").is_empty());
+        assert_eq!(
+            catalog_file_candidates("/tmp/custom-models.json"),
+            vec![PathBuf::from("/tmp/custom-models.json")]
+        );
+        assert_eq!(
+            catalog_file_candidates("/tmp/models-dir"),
+            vec![
+                PathBuf::from("/tmp/models-dir/rendered/agent-tui-thinking.json"),
+                PathBuf::from("/tmp/models-dir/agent-tui-thinking.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn acp_parses_opencode_raw_input_output_and_call_id() {
+        let upd = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "id": "call_99",
+                    "title": "bash",
+                    "status": "completed",
+                    "rawInput": {
+                        "input": { "command": "pwd" },
+                        "status": "completed",
+                        "output": "/tmp/demo\n"
+                    }
+                }
+            }
+        });
+        let evs = parse_acp_message(&upd);
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(
+            &evs[0],
+            RpcEvent::ToolStart { tool_call_id, tool_name, .. }
+            if tool_call_id == "call_99" && tool_name == "bash"
+        ));
+        assert!(matches!(
+            &evs[1],
+            RpcEvent::ToolEnd { tool_call_id, output, is_error, .. }
+            if tool_call_id == "call_99" && output == "/tmp/demo\n" && !is_error
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_session_load_without_result_sid_unblocks_and_shutdown_suppresses_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "agent-tui-acp-load-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_acp = dir.join("fake-acp-load");
+        let script = r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}), flush=True)
+    elif m == "session/load":
+        # Replay historical update BEFORE responding to session/load
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stale replay"}}}}), flush=True)
+        # Omit sessionId from session/load result (valid per ACP spec)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh reply"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+"#;
+        std::fs::write(&fake_acp, script).unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (handle, _) = {
+            let mut attempt = 0;
+            loop {
+                match AgentHandle::spawn(
+                    BackendKind::OpenCode,
+                    Some(&fake_acp),
+                    &dir,
+                    Some("existing-sid-42"),
+                    None,
+                    None,
+                    AgentMode::Agent,
+                    PermissionPolicy::FullAuto,
+                    "s1".into(),
+                    tx.clone(),
+                    &[],
+                )
+                .await
+                {
+                    Ok(res) => break res,
+                    Err(e) if attempt < 10 && format!("{e:#}").contains("Text file busy") => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(e) => panic!("Failed to spawn fake ACP: {e:#}"),
+                }
+            }
+        };
+
+        // Wait briefly for session/load to complete, then prompt (must not hang 10s!)
+        let mut saw_sid = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_sid {
+            if let Ok(Some((_, RpcEvent::BackendSessionId(sid)))) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+            {
+                assert_eq!(sid, "existing-sid-42");
+                saw_sid = true;
+            }
+        }
+        assert!(
+            saw_sid,
+            "session/load without result.sessionId must resolve session"
+        );
+
+        handle.prompt("hi").await.unwrap();
+        let mut text = String::new();
+        let mut ended = false;
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 && !ended {
+            if let Ok(Some((_, ev))) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
+            {
+                match ev {
+                    RpcEvent::TextDelta(t) => text.push_str(&t),
+                    RpcEvent::AgentEnd => ended = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(ended);
+        assert!(
+            !text.contains("stale replay"),
+            "history replay during session/load must be suppressed"
+        );
+        assert!(text.contains("fresh reply"));
+
+        // Intentional shutdown must NOT emit ProcessExited
+        handle.shutdown().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while let Ok((_, ev)) = rx.try_recv() {
+            assert!(
+                !matches!(ev, RpcEvent::ProcessExited(_)),
+                "intentional shutdown must not emit ProcessExited"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

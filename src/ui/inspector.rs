@@ -563,15 +563,17 @@ fn render_tools(frame: &mut Frame, app: &mut App, area: Rect) {
         },
     )) = tools.get(app.selected_tool)
     {
+        let safe_name = crate::markdown::sanitize_terminal_text(name);
+        let safe_args = crate::markdown::sanitize_terminal_text(&args.to_string());
         let mut detail = vec![
             Line::from(Span::styled(
-                format!("Tool: {name}"),
+                format!("Tool: {safe_name}"),
                 Style::default()
                     .fg(Theme::accent_cyan())
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                truncate_chars(&args.to_string(), split[2].width.saturating_sub(1) as usize),
+                truncate_chars(&safe_args, split[2].width.saturating_sub(1) as usize),
                 Style::default().fg(Theme::muted()),
             )),
             Line::from(""),
@@ -580,8 +582,9 @@ fn render_tools(frame: &mut Frame, app: &mut App, area: Rect) {
             if crate::pi::rpc::is_shell_env_noise(l) {
                 continue;
             }
+            let clean_l = crate::markdown::sanitize_terminal_text(l);
             detail.push(Line::from(Span::styled(
-                truncate_chars(l, split[2].width.saturating_sub(1) as usize),
+                truncate_chars(&clean_l, split[2].width.saturating_sub(1) as usize),
                 Style::default().fg(if *is_error {
                     Theme::red()
                 } else {

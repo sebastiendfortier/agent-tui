@@ -38,19 +38,14 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           for wf in ci.yml release.yml; do
-            ids=$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?per_page=50" \
+            ids=$(gh api "repos/${REPO}/actions/workflows/${wf}/runs?status=completed&per_page=50" \
               --jq '.workflow_runs | sort_by(.created_at) | reverse | .[2:] | .[].id' || true)
             for id in $ids; do
               gh api -X DELETE "repos/${REPO}/actions/runs/${id}" || true
             done
           done
-          art_ids=$(gh api "repos/${REPO}/actions/artifacts?per_page=50" \
-            --jq '.artifacts | .[].id' || true)
-          for id in $art_ids; do
-            gh api -X DELETE "repos/${REPO}/actions/artifacts/${id}" || true
-          done
           cache_ids=$(gh api "repos/${REPO}/actions/caches?per_page=50" \
-            --jq '.actions_caches | sort_by(.last_accessed_at) | reverse | .[2:] | .[].id' || true)
+            --jq '.actions_caches | sort_by(.last_accessed_at) | reverse | .[4:] | .[].id' || true)
           for id in $cache_ids; do
             gh api -X DELETE "repos/${REPO}/actions/caches/${id}" || true
           done

@@ -224,6 +224,14 @@ impl AppConfig {
                 if cfg.default_model.trim().is_empty() {
                     cfg.default_model = default_model_from_env();
                 }
+                if !cfg.default_model.trim().is_empty() {
+                    if let Some(replacement) =
+                        crate::backend::resolve_retired_model(&cfg.default_model)
+                    {
+                        cfg.default_model = replacement;
+                        cfg.save();
+                    }
+                }
                 cfg
             }
             Err(_) => {

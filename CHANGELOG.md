@@ -2,6 +2,17 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.19] - 2026-12-08
+
+### Fixed
+- **Pi startup crash & ghost sessions on retired models**: Automatically remaps retired models (e.g. `sg/qwen3.8-27b` → `qwen4-35b-a3b`) from the model catalog on config load, retries Pi once without `--model` on non-zero startup exit (clearing stale `default_model`), skips saving or loading empty system-only sessions, persists Pi model selection, attaches recent stderr on unexpected exit, and suppresses false `ProcessExited` / `Stderr` errors on intentional shutdown.
+- **Stray control & escape characters on startup and in tool output**: Initializes `App::new` before enabling raw mode/mouse/bracketed paste, drains startup terminal events, ignores modified/control keys in composer and modals, and expands `sanitize_terminal_text` across markdown headings/code fences, chat tool cards/diffs/outputs, inspector tool outputs, and paste input.
+- **ACP, worktree, diff & UI fixes**: Fixed OpenCode `session/load` missing `sessionId` hang and transcript-replay suppression, parsed `rawInput.output` / `callId` tool calls, stripped repeated `ihub/` prefixes in thinking lookup, disabled unsupported ACP steer for OpenCode, fixed `switch_to_live_session` index shift, respawned in `repo_root` on `/wt clean`, clamped New Agent thinking levels on model change, synced Settings row count (removing dead `auto_worktree` row), wired Customizations mouse clicks, and raised git diff preview cap to 4000 lines with full-diff `+/-` counts.
+
+### Changed
+- **Portable model catalog loading**: Replaced the hardcoded `/fs/ssm/eccc/...` catalog path in `src/backend.rs` with `AGENT_TUI_MODELS_DIR`, `CMDS_IHUB_MODELS_DIR`, `CMDS_IHUB_MODELS_ROOT`, optional compile-time `AGENT_TUI_DEFAULT_MODELS_DIR`, and `~/.config/agent-tui/models-catalog.json` fallback (still wired automatically in ECCC SSM `etc/profile.d` via `ssm/build-ssm.sh`).
+- **CI & test reliability**: Hardened ACP protocol replay tests against pipe timing and `ETXTBSY` races, prevented `prune-old-runs` from deleting in-progress runs or evicting active caches, separated the `musl` cache key in `release.yml`, and added SSM cargo PATH fallback in `.gitlab-ci.yml`.
+
 ## [0.1.18] - 2026-12-08
 
 ### Changed

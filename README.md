@@ -21,11 +21,7 @@ Download the latest archive from [GitHub Releases](https://github.com/sebastiend
 ```bash
 # Linux (x86_64 static musl — works on any distro / SSH host)
 curl -fsSL https://github.com/sebastiendfortier/agent-tui/releases/latest/download/agent-tui-linux-x86_64-musl.tar.gz \
-  | tar -xz -C ~/.local/bin agent-tui
-
-# macOS (Apple Silicon)
-curl -fsSL https://github.com/sebastiendfortier/agent-tui/releases/latest/download/agent-tui-macos-arm64.tar.gz \
-  | tar -xz -C ~/.local/bin agent-tui
+  | tar -xz --strip-components=1 -C ~/.local/bin agent-tui-linux-x86_64-musl/agent-tui
 ```
 
 **Option B — Build from source (Linux / macOS, requires Rust toolchain):**
@@ -110,6 +106,8 @@ You can also install [`lume`](https://github.com/sebastiendfortier/lume) for enh
   - `AGENT_TUI_DEFAULT_BACKEND` — override default CLI (`claude`, `codex`, `cursor`, `opencode`, `agy`, `pi`).
   - `AGENT_TUI_DEFAULT_MODEL` — override default model ID.
   - `AGENT_TUI_EXTRA_BIN_DIRS` — colon-separated extra directories to search for agent CLIs.
+  - `AGENT_TUI_PI_EXTRA_ARGS` — whitespace-separated extra flags appended to `pi` spawns when `pi_extra_args` in `config.json` is empty.
+  - `AGENT_TUI_MODELS_DIR` — optional JSON catalog file or directory for model thinking levels and retired-model remaps (or `none` to disable; also falls back to `~/.config/agent-tui/models-catalog.json`).
   - `AGENT_TUI_SESSION_DIR` — custom directory for unified session JSON files.
 
 ---

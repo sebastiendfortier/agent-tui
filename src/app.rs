@@ -118,6 +118,16 @@ pub struct NewAgentForm {
 impl NewAgentForm {
     pub const FIELD_COUNT: usize = 8;
 
+    pub fn clamp_thinking(&mut self, models: &[ModelInfo]) {
+        let levels = self.thinking_levels(models);
+        if levels.is_empty() || self.thinking_idx >= levels.len() {
+            self.thinking_idx = levels
+                .iter()
+                .position(|l| *l == "medium" || *l == "low")
+                .unwrap_or(0);
+        }
+    }
+
     /// Re-sync model, permission, mode, thinking, and worktree selections to `self.backend`'s
     /// real capabilities whenever the selected CLI or folder changes.
     pub fn sync_to_backend(&mut self, models: &[ModelInfo]) {
@@ -128,13 +138,7 @@ impl NewAgentForm {
         }
         self.permission_policy = caps.clamp_permission(self.permission_policy);
         self.mode = caps.clamp_mode(self.mode);
-        let levels = self.thinking_levels(models);
-        if levels.is_empty() || self.thinking_idx >= levels.len() {
-            self.thinking_idx = levels
-                .iter()
-                .position(|l| *l == "medium" || *l == "low")
-                .unwrap_or(0);
-        }
+        self.clamp_thinking(models);
     }
 
     pub fn thinking_levels(&self, models: &[ModelInfo]) -> &'static [&'static str] {
@@ -559,6 +563,8 @@ pub struct HitRegions {
     pub folder_browser_select_btn: Rect,
     pub folder_browser_cancel_btn: Rect,
     pub checkpoint_rows: Vec<(u16, usize)>,
+    pub custom_tabs: Vec<(Rect, CustomTab)>,
+    pub custom_rows: Vec<(u16, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -679,6 +685,7 @@ pub struct App {
     pub total_tokens: TokenUsage,
     pub status_toast: Option<(String, Instant)>,
     pub tick: usize,
+    pub recent_stderr: HashMap<String, Vec<String>>,
 
     // Sidebar state
     pub workspaces: Vec<WorkspaceGroup>,
@@ -804,6 +811,7 @@ impl App {
             total_tokens: TokenUsage::default(),
             status_toast: None,
             tick: 0,
+            recent_stderr: HashMap::new(),
             workspaces,
             sidebar_selected: 0,
             sidebar_scroll: 0,
@@ -1441,9 +1449,15 @@ impl App {
         })
     }
 
+    pub fn has_conversation_items(items: &[ChatItem]) -> bool {
+        items
+            .iter()
+            .any(|it| !matches!(it, ChatItem::System { .. }))
+    }
+
     /// Snapshot current active conversation into `live_sessions` so it keeps running in background.
     pub fn save_active_session(&mut self) {
-        if self.items.is_empty() && !self.is_streaming {
+        if !Self::has_conversation_items(&self.items) && !self.is_streaming {
             return;
         }
         let title = self
@@ -1608,7 +1622,7 @@ impl App {
     /// Persist the active session to the unified session store (`~/.config/agent-tui/sessions/`).
     /// Non-Pi backends always persist here; Pi sessions only persist here if no native JSONL exists yet.
     pub fn persist_active_session(&self) {
-        if self.items.is_empty() {
+        if !Self::has_conversation_items(&self.items) {
             return;
         }
         if self.backend == BackendKind::Pi && self.active_session_path.is_some() {
@@ -1643,7 +1657,7 @@ impl App {
     }
 
     pub fn persist_live_session(ls: &LiveSession) {
-        if ls.items.is_empty() {
+        if !Self::has_conversation_items(&ls.items) {
             return;
         }
         if ls.backend == BackendKind::Pi && ls.pi_state.session_file.is_some() {
@@ -1741,8 +1755,18 @@ impl App {
     }
 
     pub fn switch_to_live_session(&mut self, live_idx: usize) {
+        let Some(target_key) = self.live_sessions.get(live_idx).map(|s| s.key.clone()) else {
+            return;
+        };
+        if target_key == self.active_session_key {
+            if let Some(t) = self.live_sessions.get_mut(live_idx) {
+                t.unread_done = false;
+                t.waiting_permission = false;
+            }
+            return;
+        }
         self.save_active_session();
-        let Some(target) = self.live_sessions.get_mut(live_idx) else {
+        let Some(target) = self.live_sessions.iter_mut().find(|s| s.key == target_key) else {
             return;
         };
         target.unread_done = false;
@@ -1854,6 +1878,64 @@ impl App {
         self.toast("No background sessions need attention");
     }
 
+    fn find_tool_call_mut<'a>(
+        items: &'a mut [ChatItem],
+        tool_call_id: &str,
+        tool_name: &str,
+    ) -> Option<&'a mut ChatItem> {
+        let mut fallback_running_name: Option<usize> = None;
+        let mut fallback_any_id: Option<usize> = None;
+        for (idx, it) in items.iter().enumerate().rev() {
+            if let ChatItem::ToolCall {
+                id, name, running, ..
+            } = it
+            {
+                if id == tool_call_id {
+                    if *running {
+                        return Some(&mut items[idx]);
+                    }
+                    if fallback_any_id.is_none() {
+                        fallback_any_id = Some(idx);
+                    }
+                }
+                if *running
+                    && tool_call_id == "tool"
+                    && tool_name != "tool"
+                    && name == tool_name
+                    && fallback_running_name.is_none()
+                {
+                    fallback_running_name = Some(idx);
+                }
+            }
+        }
+        let chosen = fallback_running_name.or(fallback_any_id)?;
+        Some(&mut items[chosen])
+    }
+
+    fn record_stderr(&mut self, session_key: &str, msg: &str) {
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let buf = self
+            .recent_stderr
+            .entry(session_key.to_string())
+            .or_default();
+        if buf.last().map(|s| s.as_str()) != Some(trimmed) {
+            buf.push(trimmed.to_string());
+            if buf.len() > 3 {
+                buf.remove(0);
+            }
+        }
+    }
+
+    fn take_exit_detail(&mut self, session_key: &str) -> Option<String> {
+        self.recent_stderr
+            .remove(session_key)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.join(" | "))
+    }
+
     fn finalize_streaming_items(items: &mut [ChatItem]) {
         for it in items.iter_mut() {
             match it {
@@ -1874,9 +1956,14 @@ impl App {
         let mut notify_msg: Option<String> = None;
         let mut queued_perm: Option<QueuedPermission> = None;
         let mut prune_perms = false;
+        let mut bg_stderr: Option<String> = None;
+        let mut bg_exited: Option<(String, Option<i32>)> = None;
         if let Some(bg) = self.live_sessions.iter_mut().find(|s| s.key == session_key) {
             match ev {
-                RpcEvent::State(st) => bg.pi_state = st,
+                RpcEvent::State(st) => {
+                    bg.pi_state = st;
+                    self.recent_stderr.remove(session_key);
+                }
                 RpcEvent::BackendModel(model_id) => {
                     bg.pi_state.model = Some(ModelInfo {
                         id: model_id.clone(),
@@ -1887,7 +1974,10 @@ impl App {
                         max_tokens: 0,
                     });
                 }
-                RpcEvent::AgentStart => bg.is_streaming = true,
+                RpcEvent::AgentStart => {
+                    bg.is_streaming = true;
+                    self.recent_stderr.remove(session_key);
+                }
                 RpcEvent::AgentEnd => {
                     bg.is_streaming = false;
                     bg.unread_done = true;
@@ -1979,14 +2069,13 @@ impl App {
                 }
                 RpcEvent::ToolUpdate {
                     tool_call_id,
+                    tool_name,
                     output,
-                    ..
                 } => {
                     if let Some(ChatItem::ToolCall {
                         output: out_ref, ..
-                    }) = bg.items.iter_mut().rev().find(
-                        |it| matches!(it, ChatItem::ToolCall { id, .. } if id == &tool_call_id),
-                    ) {
+                    }) = Self::find_tool_call_mut(&mut bg.items, &tool_call_id, &tool_name)
+                    {
                         *out_ref = output;
                     }
                 }
@@ -2003,9 +2092,8 @@ impl App {
                         running,
                         duration_ms: d,
                         ..
-                    }) = bg.items.iter_mut().rev().find(
-                        |it| matches!(it, ChatItem::ToolCall { id, .. } if id == &tool_call_id),
-                    ) {
+                    }) = Self::find_tool_call_mut(&mut bg.items, &tool_call_id, &tool_name)
+                    {
                         *o = output;
                         *e = is_error;
                         *running = false;
@@ -2048,6 +2136,7 @@ impl App {
                     }
                 }
                 RpcEvent::Stderr(msg) => {
+                    bg_stderr = Some(msg.clone());
                     bg.items.push(ChatItem::System {
                         text: format!("{}: {msg}", bg.backend.badge()),
                         is_error: true,
@@ -2058,13 +2147,26 @@ impl App {
                     bg.waiting_permission = false;
                     prune_perms = true;
                     Self::finalize_streaming_items(&mut bg.items);
-                    bg.items.push(ChatItem::System {
-                        text: format!("{} exited ({code:?})", bg.backend.label()),
-                        is_error: true,
-                    });
-                    Self::persist_live_session(bg);
+                    bg_exited = Some((bg.backend.label().to_string(), code));
                 }
                 _ => {}
+            }
+        }
+        if let Some(msg) = bg_stderr {
+            self.record_stderr(session_key, &msg);
+        }
+        if let Some((label, code)) = bg_exited {
+            let detail = self.take_exit_detail(session_key);
+            let text = match detail {
+                Some(d) => format!("{label} exited ({code:?}): {d}"),
+                None => format!("{label} exited ({code:?})"),
+            };
+            if let Some(bg) = self.live_sessions.iter_mut().find(|s| s.key == session_key) {
+                bg.items.push(ChatItem::System {
+                    text,
+                    is_error: true,
+                });
+                Self::persist_live_session(bg);
             }
         }
         if prune_perms {
@@ -2172,7 +2274,7 @@ impl App {
         }
         if hit(self.hits.perm_badge_btn) {
             return Some(
-                "Click or /perm to cycle Permission Policy: Turbo (Full Auto) / Ask / Read-Only",
+                "Click or Ctrl+K to cycle Permission Policy: Turbo (Full Auto) / Ask / Read-Only",
             );
         }
         if hit(self.hits.customize_btn) {
@@ -2433,6 +2535,7 @@ impl App {
                     self.active_session_path = Some(PathBuf::from(sf));
                 }
                 self.pi_state = state;
+                self.recent_stderr.remove(&self.active_session_key);
                 self.link_open_session_to_disk();
             }
             RpcEvent::Models(models) => {
@@ -2489,6 +2592,7 @@ impl App {
                 self.is_streaming = true;
                 self.turn_may_edit = false;
                 self.chat_auto_scroll = true;
+                self.recent_stderr.remove(&self.active_session_key);
             }
             RpcEvent::AgentEnd => {
                 self.is_streaming = false;
@@ -2668,15 +2772,13 @@ impl App {
             }
             RpcEvent::ToolUpdate {
                 tool_call_id,
+                tool_name,
                 output,
-                ..
             } => {
                 if let Some(ChatItem::ToolCall {
                     output: out_ref, ..
-                }) = self.items.iter_mut().rev().find(|it| match it {
-                    ChatItem::ToolCall { id, .. } => id == &tool_call_id,
-                    _ => false,
-                }) {
+                }) = Self::find_tool_call_mut(&mut self.items, &tool_call_id, &tool_name)
+                {
                     *out_ref = output;
                 }
             }
@@ -2695,10 +2797,9 @@ impl App {
                     running,
                     duration_ms: dur,
                     ..
-                }) = self.items.iter_mut().rev().find(|it| match it {
-                    ChatItem::ToolCall { id, .. } => id == &tool_call_id,
-                    _ => false,
-                }) {
+                }) =
+                    Self::find_tool_call_mut(&mut self.items, &tool_call_id, &tool_name)
+                {
                     let may_edit = tool_may_edit_files(name, args);
                     *out_ref = output;
                     *err_ref = is_error;
@@ -2735,6 +2836,8 @@ impl App {
                 self.toast("Context compacted");
             }
             RpcEvent::Stderr(msg) => {
+                let key = self.active_session_key.clone();
+                self.record_stderr(&key, &msg);
                 self.toast(format!("{}: {msg}", self.backend.badge()));
             }
             RpcEvent::ProcessExited(code) => {
@@ -2753,8 +2856,14 @@ impl App {
                     ls.is_streaming = false;
                     ls.waiting_permission = false;
                 }
+                let key = self.active_session_key.clone();
+                let detail = self.take_exit_detail(&key);
+                let text = match detail {
+                    Some(d) => format!("{} exited ({code:?}): {d}", self.backend.label()),
+                    None => format!("{} exited ({code:?})", self.backend.label()),
+                };
                 self.items.push(ChatItem::System {
-                    text: format!("{} exited ({code:?})", self.backend.label()),
+                    text,
                     is_error: true,
                 });
             }
@@ -3484,7 +3593,7 @@ impl App {
         if trimmed.is_empty() || trimmed == "list" {
             let lines = self.scheduler.summary_lines(Instant::now());
             if lines.is_empty() {
-                self.toast("No scheduled tasks. Usage: /schedule [every] 15m <prompt>");
+                self.toast("No scheduled tasks. Use ◷ Automations (sidebar) to add one");
             } else {
                 let mut msg = String::from("Scheduled tasks:\n");
                 for l in &lines {
@@ -3515,7 +3624,7 @@ impl App {
                     self.toast(format!("Scheduled task #{id} not found"));
                 }
             } else {
-                self.toast("Usage: /schedule cancel <id>");
+                self.toast("Invalid task id");
             }
             return;
         }
@@ -3588,16 +3697,26 @@ impl App {
             let wt_path = self.cwd.clone();
             match remove_session_worktree(&repo_root, &wt_path, force) {
                 Ok(()) => {
-                    self.cwd = repo_root;
+                    self.cwd = repo_root.clone();
                     self.active_worktree_repo = None;
+                    if let Some(ls) = self
+                        .live_sessions
+                        .iter_mut()
+                        .find(|s| s.key == self.active_session_key)
+                    {
+                        ls.worktree_path = None;
+                        ls.cwd = repo_root;
+                    }
                     self.terminal = None;
                     self.refresh_git_and_files();
+                    self.pending_actions
+                        .push(PendingAction::SwitchActiveBackend(self.backend));
                     self.toast("Removed session worktree & returned to main repo");
                 }
-                Err(e) => self.toast(format!("{e} (use `/wt clean --force` to force)")),
+                Err(e) => self.toast(format!("{e} (use Ctrl+K → Force-Clean Active Worktree)")),
             }
         } else {
-            self.toast("Usage: /wt list | /wt clean [--force]");
+            self.toast("Use Ctrl+K Command Palette for worktree actions");
         }
     }
 
@@ -3675,6 +3794,10 @@ impl App {
         // Reset cached ACP thought levels so the new model's levels apply immediately until ACP pushes an update.
         self.agy_thought_levels = None;
         self.pi_state.model = Some(model.clone());
+        if self.backend == BackendKind::Pi && !model.id.trim().is_empty() {
+            self.config.default_model = model.id.clone();
+            self.config.save();
+        }
         self.pending_actions.push(PendingAction::SetModel {
             provider: model.provider,
             model_id: model.id.clone(),
@@ -3889,7 +4012,7 @@ impl App {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let clean: String = s.chars().filter(|&c| c != '\r').collect();
+        let clean = crate::markdown::sanitize_terminal_text(s);
         if clean.is_empty() {
             return;
         }
@@ -5785,5 +5908,136 @@ mod tests {
         app.handle_rpc_event(RpcEvent::ProcessExited(Some(1)));
         assert_eq!(app.modal, ActiveModal::None);
         assert!(app.pending_permissions.is_empty());
+    }
+
+    #[test]
+    fn error_only_sessions_are_not_saved_and_stderr_attaches_to_exit() {
+        let mut app = test_app();
+        app.active_session_key = "s1".into();
+        app.handle_rpc_event(RpcEvent::Stderr("Error: Model \"bad\" not found".into()));
+        app.handle_rpc_event(RpcEvent::ProcessExited(Some(1)));
+
+        assert!(matches!(
+            app.items.last(),
+            Some(ChatItem::System { text, is_error: true })
+            if text.contains("exited (Some(1))") && text.contains("Model \"bad\" not found")
+        ));
+        app.save_active_session();
+        assert!(
+            app.live_sessions.is_empty(),
+            "error-only sessions must not create ghost live_sessions"
+        );
+        assert!(!App::has_conversation_items(&app.items));
+    }
+
+    #[test]
+    fn switch_to_live_session_zero_does_not_shift_after_saving_active() {
+        let mut app = test_app();
+        app.live_sessions.push(LiveSession {
+            key: "s-existing".into(),
+            title: "Existing Chat".into(),
+            custom_title: false,
+            cwd: app.cwd.clone(),
+            worktree_path: None,
+            backend: BackendKind::Pi,
+            backend_session_id: None,
+            backend_sessions: HashMap::new(),
+            last_backend_item_idx: HashMap::new(),
+            pending_handoff: None,
+            checkpoints: Vec::new(),
+            unified_id: "ut-existing".into(),
+            items: vec![ChatItem::User {
+                text: "existing prompt".into(),
+            }],
+            is_streaming: false,
+            unread_done: false,
+            waiting_permission: false,
+            pi_state: PiState::default(),
+            total_tokens: TokenUsage::default(),
+        });
+
+        app.active_session_key = "s-unsaved".into();
+        app.active_unified_id = "ut-unsaved".into();
+        app.items = vec![ChatItem::User {
+            text: "unsaved active".into(),
+        }];
+
+        app.switch_to_live_session(0);
+        assert_eq!(app.active_session_key, "s-existing");
+        assert_eq!(app.active_unified_id, "ut-existing");
+    }
+
+    #[test]
+    fn new_agent_form_clamps_thinking_and_tool_end_prefers_running_tool() {
+        let models = vec![
+            ModelInfo {
+                id: "claude-opus".into(),
+                name: "Claude Opus".into(),
+                provider: "pi".into(),
+                reasoning: true,
+                context_window: 0,
+                max_tokens: 0,
+            },
+            ModelInfo {
+                id: "ihub/qwen3.8-27b".into(),
+                name: "Qwen 3.8".into(),
+                provider: "pi".into(),
+                reasoning: true,
+                context_window: 0,
+                max_tokens: 0,
+            },
+        ];
+        let mut form = NewAgentForm {
+            backend: BackendKind::Pi,
+            folder: "/tmp".into(),
+            branches: Vec::new(),
+            branch_idx: 0,
+            use_worktree: false,
+            model_idx: 0,
+            permission_policy: PermissionPolicy::FullAuto,
+            mode: AgentMode::Agent,
+            thinking_idx: 4, // "high" on 5-level Pi default
+            field: 4,
+        };
+        form.model_idx = 1; // switch to 4-level Qwen 3.8
+        form.clamp_thinking(&models);
+        assert!(form.thinking_idx < form.thinking_levels(&models).len());
+
+        let mut app = test_app();
+        app.items.push(ChatItem::ToolCall {
+            id: "tool".into(),
+            name: "read".into(),
+            args: Value::Null,
+            output: "first output".into(),
+            is_error: false,
+            running: false,
+            duration_ms: None,
+            expanded: false,
+        });
+        app.items.push(ChatItem::ToolCall {
+            id: "tool".into(),
+            name: "bash".into(),
+            args: Value::Null,
+            output: String::new(),
+            is_error: false,
+            running: true,
+            duration_ms: None,
+            expanded: false,
+        });
+        app.handle_rpc_event(RpcEvent::ToolEnd {
+            tool_call_id: "tool".into(),
+            tool_name: "bash".into(),
+            output: "second output".into(),
+            is_error: false,
+            duration_ms: Some(10),
+        });
+        assert!(matches!(
+            &app.items[0],
+            ChatItem::ToolCall { output, .. } if output == "first output"
+        ));
+        assert!(matches!(
+            &app.items[1],
+            ChatItem::ToolCall { output, running: false, .. } if output == "second output"
+        ));
     }
 }

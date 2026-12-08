@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -148,6 +148,7 @@ pub struct PiClient {
     stdin: Mutex<ChildStdin>,
     child: Arc<Mutex<Child>>,
     next_id: AtomicU64,
+    shutting_down: Arc<AtomicBool>,
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -251,15 +252,23 @@ impl PiClient {
         let child_arc = Arc::new(Mutex::new(child));
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let shutting_down = Arc::new(AtomicBool::new(false));
 
         // Stdout JSON-lines reader
         let tx_out = tx.clone();
         let child_bg = Arc::clone(&child_arc);
+        let shutdown_out = Arc::clone(&shutting_down);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
-                if trimmed.is_empty() || !trimmed.starts_with('{') {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !trimmed.starts_with('{') {
+                    if !is_shell_env_noise(trimmed) && !shutdown_out.load(Ordering::SeqCst) {
+                        let _ = tx_out.send(RpcEvent::Stderr(trimmed.to_string()));
+                    }
                     continue;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
@@ -275,15 +284,18 @@ impl PiClient {
                 .await
                 .ok()
                 .and_then(|s| s.code());
-            let _ = tx_out.send(RpcEvent::ProcessExited(code));
+            if !shutdown_out.load(Ordering::SeqCst) {
+                let _ = tx_out.send(RpcEvent::ProcessExited(code));
+            }
         });
 
         // Stderr reader (filter out harmless HPC module function import noise)
         let tx_err = tx;
+        let shutdown_err = Arc::clone(&shutting_down);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if is_shell_env_noise(&line) {
+                if is_shell_env_noise(&line) || shutdown_err.load(Ordering::SeqCst) {
                     continue;
                 }
                 let trimmed = line.trim();
@@ -298,6 +310,7 @@ impl PiClient {
                 stdin: Mutex::new(stdin),
                 child: child_arc,
                 next_id: AtomicU64::new(1),
+                shutting_down,
             },
             rx,
         ))
@@ -373,6 +386,7 @@ impl PiClient {
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
     }
@@ -717,5 +731,43 @@ mod tests {
             parse_rpc_event(&json!({"type": "auto_compaction_end"})),
             Some(RpcEvent::CompactionEnd)
         ));
+    }
+
+    #[tokio::test]
+    async fn intentional_shutdown_suppresses_process_exited() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("agent-tui-pi-shutdown-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_pi = dir.join("fake-pi");
+        std::fs::write(
+            &fake_pi,
+            "#!/usr/bin/env python3\nimport sys, time\ntime.sleep(5)\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (client, mut rx) = {
+            let mut attempt = 0;
+            loop {
+                match PiClient::spawn(fake_pi.clone(), &dir, None, None, None, &[]).await {
+                    Ok(res) => break res,
+                    Err(e) if attempt < 10 && format!("{e:#}").contains("Text file busy") => {
+                        attempt += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(e) => panic!("Failed to spawn fake pi: {e:#}"),
+                }
+            }
+        };
+        client.shutdown().await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, RpcEvent::ProcessExited(_)),
+                "intentional shutdown must suppress ProcessExited"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

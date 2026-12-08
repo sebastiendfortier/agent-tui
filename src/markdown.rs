@@ -16,7 +16,7 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
         if let Some(rest) = trimmed.strip_prefix("```") {
             if !in_code_block {
                 in_code_block = true;
-                code_lang = rest.trim().to_string();
+                code_lang = sanitize_terminal_text(rest.trim());
                 let label = if code_lang.is_empty() {
                     " code ".to_string()
                 } else {
@@ -78,7 +78,7 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
         // Headings
         if let Some(h) = trimmed.strip_prefix("### ") {
             out.push(Line::from(Span::styled(
-                h.to_string(),
+                sanitize_terminal_text(h),
                 Style::default()
                     .fg(Theme::accent_cyan())
                     .add_modifier(Modifier::BOLD),
@@ -87,7 +87,7 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
         }
         if let Some(h) = trimmed.strip_prefix("## ") {
             out.push(Line::from(Span::styled(
-                h.to_string(),
+                sanitize_terminal_text(h),
                 Style::default()
                     .fg(Theme::accent())
                     .add_modifier(Modifier::BOLD),
@@ -96,7 +96,7 @@ pub fn render_markdown(input: &str, max_width: usize) -> Vec<Line<'static>> {
         }
         if let Some(h) = trimmed.strip_prefix("# ") {
             out.push(Line::from(Span::styled(
-                h.to_string(),
+                sanitize_terminal_text(h),
                 Style::default()
                     .fg(Theme::text())
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -233,7 +233,7 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                         }
                     }
                 }
-                Some(']') => {
+                Some(']') | Some('P') | Some('_') | Some('^') | Some('X') => {
                     chars.next();
                     while let Some(ch) = chars.next() {
                         if ch == '\x07' {
@@ -244,6 +244,13 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                             break;
                         }
                     }
+                }
+                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
+                    chars.next();
+                    let _ = chars.next();
+                }
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
                 }
                 _ => {}
             }
@@ -350,5 +357,26 @@ mod tests {
         let wrapped = wrap_plain("supercalifragilisticexpialidocious", 12);
         assert!(wrapped.len() >= 3);
         assert!(wrapped.iter().all(|l| l.chars().count() <= 12));
+    }
+
+    #[test]
+    fn sanitizes_csi_osc_dcs_charset_and_two_byte_escapes() {
+        let dirty = "\x1b[31mred\x1b[0m \x1b]0;title\x07\x1bP1$r\x1b\\\x1b(B\x1b=hello\r\x00\n# \x1b[32mHead\x1b[0m";
+        let clean = sanitize_terminal_text(dirty);
+        assert_eq!(clean, "red hello\n# Head");
+        let lines = render_markdown("# \x1b[32mHead\x1b[0m\n```\x1b[31mrust\x1b[0m\n```", 40);
+        let joined: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Head"));
+        assert!(joined.contains("rust"));
+        assert!(!joined.contains('\x1b'));
     }
 }

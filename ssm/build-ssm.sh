@@ -63,6 +63,9 @@ else
 fi
 export PATH="${_agent_tui_dir}/bin:${PATH}"
 export AGENT_TUI_ROOT="${_agent_tui_dir}"
+if [ -z "${AGENT_TUI_MODELS_DIR:-}" ] && [ -z "${CMDS_IHUB_MODELS_DIR:-}" ] && [ -d "/fs/ssm/eccc/cmd/cmds/apps/ihub-models/latest/all/share/ihub-models" ]; then
+  export CMDS_IHUB_MODELS_DIR="/fs/ssm/eccc/cmd/cmds/apps/ihub-models/latest/all/share/ihub-models"
+fi
 unset _agent_tui_dir
 EOF
 chmod 644 "${STAGE}/etc/profile.d/${PKG_DIR}.sh"

@@ -156,6 +156,13 @@ pub fn scan_workspace_groups(
         if sess.archived || is_archived(&sess.id, &fpath) {
             continue;
         }
+        let has_real_content = sess
+            .items
+            .iter()
+            .any(|it| !matches!(it, session_store::SavedChatItem::System { .. }));
+        if !has_real_content {
+            continue;
+        }
         let canon = fs::canonicalize(&sess.cwd).unwrap_or_else(|_| sess.cwd.clone());
         if let Some(slot) = by_cwd.get_mut(&canon) {
             // Avoid duplicating a Pi session if its native JSONL is already listed

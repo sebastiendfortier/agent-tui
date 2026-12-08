@@ -1,6 +1,6 @@
 # agent-tui — Handoff
 
-Date: 2026-12-07 · Version: 0.1.17 (tagged `v0.1.17`, pushed, SSM `latest` → 0.1.17)
+Date: 2026-12-08 · Version: 0.1.19
 
 ## What this is
 

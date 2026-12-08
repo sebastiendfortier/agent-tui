@@ -1,7 +1,7 @@
 mod chat;
 mod composer;
 mod inspector;
-mod modals;
+pub mod modals;
 pub mod sidebar;
 
 use crate::app::{ActiveModal, App};
@@ -602,10 +602,10 @@ mod tests {
         assert!(ect_screen.contains("pi_extra_args"));
         assert!(ect_screen.contains("-e ~/ss/superpowers"));
 
-        // Settings tab row 8 (Pi extra args) renders with its value
+        // Settings tab row 7 (Pi extra args) renders with its value
         app.modal = ActiveModal::Customizations {
             tab: CustomTab::Settings,
-            selected: 8,
+            selected: 7,
         };
         let st8_screen = render_to_string(&mut app, 120, 34);
         assert!(st8_screen.contains("Pi extra args"));

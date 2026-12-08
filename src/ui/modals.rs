@@ -7,6 +7,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
+pub const SETTINGS_ROW_COUNT: usize = 8;
+
 fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
     let cw = w.min(area.width.saturating_sub(4));
     let ch = h.min(area.height.saturating_sub(4));
@@ -805,16 +807,24 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 }
             };
 
-            let tabs_line = Line::from(vec![
-                Span::raw(" "),
-                Span::styled(" Rules ", tab_style(CustomTab::Rules)),
-                Span::raw(" "),
-                Span::styled(" MCP Servers ", tab_style(CustomTab::Mcp)),
-                Span::raw(" "),
-                Span::styled(" Extensions ", tab_style(CustomTab::Extensions)),
-                Span::raw(" "),
-                Span::styled(" Settings ", tab_style(CustomTab::Settings)),
-            ]);
+            let mut tab_x = chunks[0].x + 1;
+            let tab_y = chunks[0].y;
+            let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+            for (t, label) in [
+                (CustomTab::Rules, " Rules "),
+                (CustomTab::Mcp, " MCP Servers "),
+                (CustomTab::Extensions, " Extensions "),
+                (CustomTab::Settings, " Settings "),
+            ] {
+                let tw = unicode_width::UnicodeWidthStr::width(label) as u16;
+                app.hits
+                    .custom_tabs
+                    .push((Rect::new(tab_x, tab_y, tw, 1), t));
+                tab_spans.push(Span::styled(label, tab_style(t)));
+                tab_spans.push(Span::raw(" "));
+                tab_x += tw + 1;
+            }
+            let tabs_line = Line::from(tab_spans);
             frame.render_widget(Paragraph::new(tabs_line), chunks[0]);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -847,10 +857,6 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                             on_off(app.config.auto_expand_tools).to_string(),
                         ),
                         (
-                            "Auto-isolate new agents in Git worktree",
-                            on_off(app.config.auto_worktree).to_string(),
-                        ),
-                        (
                             "Default Permission Policy",
                             app.config.permission_policy.label().to_string(),
                         ),
@@ -870,6 +876,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     rows.iter()
                         .enumerate()
                         .map(|(i, (label, val))| {
+                            app.hits.custom_rows.push((chunks[2].y + i as u16, i));
                             let is_sel = i == *selected;
                             let bg = if is_sel {
                                 Theme::selection_bg()
@@ -914,6 +921,7 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                         list.iter()
                             .enumerate()
                             .map(|(i, item)| {
+                                app.hits.custom_rows.push((chunks[2].y + i as u16, i));
                                 let is_sel = i == *selected;
                                 let bg = if is_sel {
                                     Theme::selection_bg()
@@ -1642,8 +1650,8 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                 ),
                 ("Ctrl+K / Ctrl+P", "Command Palette"),
                 (
-                    "Alt+, / F6 (/customize)",
-                    "Customizations (Rules, MCP, Extensions, Theme)",
+                    "Alt+, / F6",
+                    "Customizations (Rules, MCP, Extensions, Settings)",
                 ),
                 ("Alt+M / F4 · Ctrl+T", "Model Picker / Cycle Thinking Level"),
                 (
@@ -1676,8 +1684,8 @@ pub fn render_modal(frame: &mut Frame, app: &mut App, area: Rect) {
                     "Stage/All · Inline Comment · Commit · Discard",
                 ),
                 (
-                    "/perm · /schedule · /wt",
-                    "Permissions (Turbo/Ask/RO) · Timers · Worktrees",
+                    "Ctrl+K Palette",
+                    "Permissions, Automations, Worktrees & Checkpoints",
                 ),
                 ("Ctrl+N / Esc", "New Session / Stop running agent"),
                 ("F2 / F3 / F5", "Toggle Thinking / Tool outputs / Refresh"),
