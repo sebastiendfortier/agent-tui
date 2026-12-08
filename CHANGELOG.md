@@ -2,6 +2,11 @@
 
 All notable changes to `agent-tui` are documented in this file.
 
+## [0.1.18] - 2026-12-08
+
+### Changed
+- **Runtime `ihub-models` thinking-level lookup**: `BackendKind::thinking_levels_for` now reads `/fs/ssm/eccc/cmd/cmds/apps/ihub-models/latest/all/share/ihub-models/rendered/agent-tui-thinking.json` (respecting `CMDS_IHUB_MODELS_DIR`, with bundled fallback) so future model updates require no binary rebuild.
+
 ## [0.1.17] - 2026-12-07
 
 ### Added

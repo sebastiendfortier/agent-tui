@@ -302,6 +302,9 @@ impl BackendKind {
     /// Qwen3.8 on iHub/SG rejects Pi's `minimal` and expects `off`, `low`, `medium`, or `high`.
     /// Qwen4 supports `off`, `low`, `high`, `xhigh` on Pi and `default`, `low`, `high` on OpenCode.
     pub fn thinking_levels_for(self, model_id: &str) -> &'static [&'static str] {
+        if let Some(levels) = lookup_thinking_levels(catalog_thinking_map(), self, model_id) {
+            return levels;
+        }
         const PI_QWEN: &[&str] = &["off", "low", "medium", "high"];
         const PI_QWEN4: &[&str] = &["off", "low", "high", "xhigh"];
         const OPENCODE_EFFORT: &[&str] = &["default", "low", "medium", "high"];
@@ -339,6 +342,94 @@ impl BackendKind {
             Self::Cursor => "set effort= in the model id",
             _ => "not supported",
         }
+    }
+}
+
+const DEFAULT_IHUB_MODELS_DIR: &str =
+    "/fs/ssm/eccc/cmd/cmds/apps/ihub-models/latest/all/share/ihub-models";
+
+#[derive(Debug, Clone, Deserialize)]
+struct CatalogThinkingRaw {
+    #[serde(default)]
+    pi: Option<Vec<String>>,
+    #[serde(default)]
+    opencode: Option<Vec<String>>,
+    #[serde(default)]
+    agy: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CatalogThinkingFile {
+    #[serde(default)]
+    models: HashMap<String, CatalogThinkingRaw>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CatalogThinkingSlices {
+    pi: Option<&'static [&'static str]>,
+    opencode: Option<&'static [&'static str]>,
+    agy: Option<&'static [&'static str]>,
+}
+
+fn leak_str_slice(items: Vec<String>) -> &'static [&'static str] {
+    let leaked_items: Vec<&'static str> = items
+        .into_iter()
+        .map(|s| Box::leak(s.into_boxed_str()) as &'static str)
+        .collect();
+    Box::leak(leaked_items.into_boxed_slice())
+}
+
+fn parse_catalog_thinking(raw: &str) -> Option<HashMap<String, CatalogThinkingSlices>> {
+    let parsed: CatalogThinkingFile = serde_json::from_str(raw).ok()?;
+    let mut map = HashMap::with_capacity(parsed.models.len());
+    for (k, v) in parsed.models {
+        map.insert(
+            k.to_ascii_lowercase(),
+            CatalogThinkingSlices {
+                pi: v.pi.map(leak_str_slice),
+                opencode: v.opencode.map(leak_str_slice),
+                agy: v.agy.map(leak_str_slice),
+            },
+        );
+    }
+    Some(map)
+}
+
+fn catalog_thinking_map() -> &'static HashMap<String, CatalogThinkingSlices> {
+    static CATALOG: OnceLock<HashMap<String, CatalogThinkingSlices>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let env_dir = std::env::var("CMDS_IHUB_MODELS_DIR").unwrap_or_default();
+        let trimmed = env_dir.trim();
+        if trimmed == "none" {
+            return HashMap::new();
+        }
+        let dir = if trimmed.is_empty() {
+            Path::new(DEFAULT_IHUB_MODELS_DIR)
+        } else {
+            Path::new(trimmed)
+        };
+        let path = dir.join("rendered/agent-tui-thinking.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| parse_catalog_thinking(&s))
+            .unwrap_or_default()
+    })
+}
+
+fn lookup_thinking_levels(
+    catalog: &HashMap<String, CatalogThinkingSlices>,
+    kind: BackendKind,
+    model_id: &str,
+) -> Option<&'static [&'static str]> {
+    let id = model_id.to_ascii_lowercase();
+    let entry = catalog
+        .get(&id)
+        .or_else(|| id.strip_prefix("ihub/").and_then(|rest| catalog.get(rest)))?;
+    match kind {
+        BackendKind::Pi => entry.pi,
+        BackendKind::OpenCode => entry.opencode,
+        BackendKind::Agy => entry.agy,
+        _ => None,
     }
 }
 
@@ -3573,6 +3664,29 @@ mod tests {
         )
         .unwrap();
         assert!(qwen4_med.iter().any(|a| a == "ihub/qwen4-35b-a3b"));
+
+        let custom_json = r#"{
+            "models": {
+                "qwen5-next": {
+                    "pi": ["off", "xhigh"],
+                    "opencode": ["default", "high"],
+                    "agy": []
+                }
+            }
+        }"#;
+        let parsed = parse_catalog_thinking(custom_json).expect("valid catalog json");
+        assert_eq!(
+            lookup_thinking_levels(&parsed, BackendKind::Pi, "ihub/qwen5-next"),
+            Some(&["off", "xhigh"][..])
+        );
+        assert_eq!(
+            lookup_thinking_levels(&parsed, BackendKind::OpenCode, "ihub/qwen5-next"),
+            Some(&["default", "high"][..])
+        );
+        assert_eq!(
+            lookup_thinking_levels(&parsed, BackendKind::Agy, "qwen5-next"),
+            Some(&[][..])
+        );
         assert!(!qwen4_med.iter().any(|a| a == "ihub/qwen4-35b-a3b#medium"));
 
         let qwen4_high = build_stream_cli_args_with_options(
