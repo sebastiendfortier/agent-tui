@@ -2551,12 +2551,10 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
                         };
                     }
                 }
-                KeyCode::Enter => {
-                    if len > 0 {
-                        let idx = (*selected).min(len - 1);
-                        app.pending_actions
-                            .push(PendingAction::RewindCheckpoint(idx));
-                    }
+                KeyCode::Enter if len > 0 => {
+                    let idx = (*selected).min(len - 1);
+                    app.pending_actions
+                        .push(PendingAction::RewindCheckpoint(idx));
                 }
                 _ => {}
             }
