@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # keep in sync with TOOLCHAIN_RUST_VERSION in .gitlab-ci.yml
       - uses: dtolnay/rust-toolchain@1.91.1
         with:
           components: rustfmt, clippy

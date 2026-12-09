@@ -25,6 +25,7 @@ jobs:
             echo "Tag v${TAG_VER} does not match Cargo.toml version ${CARGO_VER}" >&2
             exit 1
           fi
+      # keep in sync with TOOLCHAIN_RUST_VERSION in .gitlab-ci.yml
       - uses: dtolnay/rust-toolchain@1.91.1
         with:
           components: rustfmt, clippy
@@ -40,6 +41,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+      # keep in sync with TOOLCHAIN_RUST_VERSION in .gitlab-ci.yml
       - uses: dtolnay/rust-toolchain@1.91.1
         with:
           targets: x86_64-unknown-linux-musl

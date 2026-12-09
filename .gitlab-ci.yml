@@ -13,6 +13,9 @@ workflow:
 
 variables:
   CARGO_TERM_COLOR: always
+  # Rust toolchain pin — keep in sync with .github/workflows/ci.yml and
+  # .github/workflows/release.yml (dtolnay/rust-toolchain@1.91.1).
+  TOOLCHAIN_RUST_VERSION: "1.91.1"
 
 .setup_toolchain: &setup_toolchain
   - |
@@ -25,14 +28,38 @@ variables:
     if [ -n "${CI_ENV_INIT:-}" ] && [ -f "${CI_ENV_INIT}" ]; then
       source "${CI_ENV_INIT}" 2>/dev/null || true
     fi
+    # PATH priority: CI_CARGO_BIN > musl-tools > shared cargo domain > ~/.cargo/bin.
+    # Build the prefix in order and prepend once — the old per-item prepend
+    # inverted the list, so ~/.cargo/bin won and the runner's unpinned rustup
+    # default decided the toolchain.
+    _tool_bins=""
     for d in "${CI_CARGO_BIN:-}" "${CI_MUSL_BIN:-}" "/fs/ssm/eccc/cmd/cmds/apps/cargo/master/latest/bin" "${HOME}/.cargo/bin"; do
       if [ -n "${d}" ] && [ -d "${d}" ]; then
-        export PATH="${d}:${PATH}"
+        _tool_bins="${_tool_bins:+${_tool_bins}:}${d}"
       fi
     done
+    export PATH="${_tool_bins}:${PATH}"
     command -v cargo >/dev/null || { echo "cargo not found on PATH; set CI_CARGO_BIN" >&2; exit 1; }
     if [ -n "${TMPDIR:-}" ] && [ ! -d "${TMPDIR}" ]; then
       export TMPDIR="/tmp"
+    fi
+    # Pin the toolchain both CIs agree on, independent of the runner user's
+    # rustup default (the cargo domain's cargo/rustc are rustup proxies).
+    # First run downloads into the runner's rustup home; later runs reuse it.
+    if command -v rustup >/dev/null 2>&1; then
+      if ! rustup toolchain list 2>/dev/null | grep -q "^${TOOLCHAIN_RUST_VERSION}-"; then
+        echo "installing pinned toolchain rustc ${TOOLCHAIN_RUST_VERSION} (first run only)..."
+        rustup toolchain install "${TOOLCHAIN_RUST_VERSION}" \
+          --profile minimal --component rustfmt --component clippy \
+          --target x86_64-unknown-linux-musl || exit 1
+      fi
+      export RUSTUP_TOOLCHAIN="${TOOLCHAIN_RUST_VERSION}"
+    fi
+    _rustc_ver="$(rustc --version 2>/dev/null | awk '{print $2}')"
+    echo "toolchain: rustc ${_rustc_ver:-none} at $(command -v rustc), pinned ${TOOLCHAIN_RUST_VERSION}"
+    if [ "${_rustc_ver}" != "${TOOLCHAIN_RUST_VERSION}" ]; then
+      echo "ERROR: pinned rustc ${TOOLCHAIN_RUST_VERSION} not in effect (got ${_rustc_ver:-none}); bump TOOLCHAIN_RUST_VERSION here and in .github/workflows/*.yml together" >&2
+      exit 1
     fi
 
 lint-and-test:
