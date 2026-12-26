@@ -300,7 +300,7 @@ impl BackendKind {
 
     /// Thinking levels the active model actually accepts.
     /// Qwen3.8 on iHub/SG rejects Pi's `minimal` and expects `off`, `low`, `medium`, or `high`.
-    /// Qwen4 supports `off`, `low`, `high`, `xhigh` on Pi and `default`, `low`, `high` on OpenCode.
+    /// Qwen4 supports `off`, `low`, `high`, `xhigh` on Pi and `default`, `low`, `high`, `xhigh` on OpenCode.
     pub fn thinking_levels_for(self, model_id: &str) -> &'static [&'static str] {
         if let Some(levels) = lookup_thinking_levels(&catalog_data().models, self, model_id) {
             return levels;
@@ -308,7 +308,7 @@ impl BackendKind {
         const PI_QWEN: &[&str] = &["off", "low", "medium", "high"];
         const PI_QWEN4: &[&str] = &["off", "low", "high", "xhigh"];
         const OPENCODE_EFFORT: &[&str] = &["default", "low", "medium", "high"];
-        const OPENCODE_QWEN4_EFFORT: &[&str] = &["default", "low", "high"];
+        const OPENCODE_QWEN4_EFFORT: &[&str] = &["default", "low", "high", "xhigh"];
         const AGY: &[&str] = &["low", "medium", "high", "xhigh"];
         let id = model_id.to_ascii_lowercase();
         if self == Self::Agy {
@@ -920,7 +920,7 @@ fn opencode_model_with_effort(model_id: &str, thinking: Option<&str>) -> String 
     let lower = base.to_ascii_lowercase();
     if lower.contains("qwen4") {
         return match thinking {
-            Some(level @ ("low" | "high")) => format!("{base}#{level}"),
+            Some(level @ ("low" | "high" | "xhigh")) => format!("{base}#{level}"),
             _ => base.to_string(),
         };
     }
@@ -4486,5 +4486,26 @@ for line in sys.stdin:
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_qwen4_preserves_xhigh_effort() {
+        assert_eq!(
+            opencode_model_with_effort("ihub/qwen4-35b-a3b", Some("xhigh")),
+            "ihub/qwen4-35b-a3b#xhigh"
+        );
+        assert_eq!(
+            opencode_model_with_effort("ihub/qwen4-35b-a3b", Some("high")),
+            "ihub/qwen4-35b-a3b#high"
+        );
+        assert_eq!(
+            opencode_model_with_effort("ihub/qwen4-35b-a3b", Some("default")),
+            "ihub/qwen4-35b-a3b"
+        );
+        assert!(
+            BackendKind::OpenCode
+                .thinking_levels_for("ihub/qwen4-35b-a3b")
+                .contains(&"xhigh")
+        );
     }
 }
