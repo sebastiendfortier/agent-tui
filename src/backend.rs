@@ -3839,7 +3839,7 @@ mod tests {
         );
         assert_eq!(
             BackendKind::OpenCode.thinking_levels_for("ihub/qwen4-35b-a3b"),
-            &["default", "low", "high"][..]
+            &["default", "low", "high", "xhigh"][..]
         );
         assert!(BackendKind::Agy
             .thinking_levels_for("qwen4-35b-a3b")
