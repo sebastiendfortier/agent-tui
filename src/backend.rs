@@ -4502,10 +4502,8 @@ for line in sys.stdin:
             opencode_model_with_effort("ihub/qwen4-35b-a3b", Some("default")),
             "ihub/qwen4-35b-a3b"
         );
-        assert!(
-            BackendKind::OpenCode
-                .thinking_levels_for("ihub/qwen4-35b-a3b")
-                .contains(&"xhigh")
-        );
+        assert!(BackendKind::OpenCode
+            .thinking_levels_for("ihub/qwen4-35b-a3b")
+            .contains(&"xhigh"));
     }
 }
